@@ -13,34 +13,39 @@ class BinanceService {
 
   // --- Proxy Helper ---
   private async fetchViaProxy(targetUrl: string): Promise<any> {
-    // Cloudflare Pages maps 'functions/api/proxy.js' to '/api/proxy'
+    // Check if we are in dev mode or prod
+    const isDev = window.location.hostname === 'localhost';
+    
+    // In production (Cloudflare Pages), use the local function proxy
     const proxyUrl = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
     
     try {
+        // 1. Try Proxy first
         const res = await fetch(proxyUrl);
         
-        // If 404, it means the backend function is not running
-        if (res.status === 404) {
-            console.warn('Proxy endpoint 404. Trying direct fetch (CORS dependent).');
-            const directRes = await fetch(targetUrl);
-            if (!directRes.ok) throw new Error(`Direct fetch failed: ${directRes.status}`);
-            return directRes.json();
+        if (res.ok) {
+            return await res.json();
         }
 
-        if (!res.ok) {
-          throw new Error(`Proxy fetch failed: ${res.statusText}`);
-        }
-        return res.json();
+        // 2. Fallback: Direct Fetch (Only works if CORS allows or in certain environments)
+        // Usually fails in browser for Binance, but good for local debugging if proxy is down
+        console.warn(`Proxy failed (${res.status}), trying direct fetch...`);
+        const directRes = await fetch(targetUrl);
+        if (!directRes.ok) throw new Error(`Direct fetch failed: ${directRes.status}`);
+        return await directRes.json();
+
     } catch (error) {
         console.error('Data fetch error:', error);
-        return null;
+        return []; // Return empty array on error to prevent crashes
     }
   }
 
-  // --- REST API Fallback for Ticker ---
+  // --- REST API: Get Ticker ---
   async fetchTicker(symbol: string): Promise<TickerData | null> {
     const url = `https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol.toUpperCase()}`;
     const data = await this.fetchViaProxy(url);
+    
+    // Validate data structure
     if (data && data.lastPrice) {
       return {
         symbol: data.symbol,
@@ -51,55 +56,16 @@ class BinanceService {
     return null;
   }
 
-  // --- WebSocket Logic ---
+  // --- REST API: Get Klines (Ascending Order) ---
   
-  connectTicker(symbol: string = 'btcusdt') {
-    if (this.wsTicker) return;
-    // Changed port from 9443 to 443 (wss://stream.binance.com:443/ws/...) or just standard wss://stream.binance.com/ws/...
-    this.wsTicker = new WebSocket(`wss://stream.binance.com/ws/${symbol}@ticker`);
-    this.wsTicker.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        const ticker: TickerData = {
-          symbol: data.s,
-          price: parseFloat(data.c),
-          percentChange: parseFloat(data.P),
-        };
-        this.tickerSubscribers.forEach(cb => cb(ticker));
-      } catch (e) {
-        console.error("WS Ticker Parse Error", e);
-      }
-    };
-    this.wsTicker.onclose = () => { 
-        this.wsTicker = null;
-        setTimeout(() => this.connectTicker(symbol), 5000); 
-    };
-    this.wsTicker.onerror = (err) => {
-        console.error("WS Ticker Error", err);
-    }
-  }
-
-  subscribeTicker(callback: TickerCallback) {
-    this.tickerSubscribers.push(callback);
-    return () => { this.tickerSubscribers = this.tickerSubscribers.filter(cb => cb !== callback); };
-  }
-
-  // --- REST API via Proxy ---
-
-  async fetchSpotKlines(symbol: string, interval: string, limit: number = 1000, endTime?: number): Promise<KlineData[]> {
-    let url = `https://api.binance.com/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
-    if (endTime) {
-      url += `&endTime=${endTime}`;
-    }
+  async fetchSpotKlines(symbol: string, interval: string, limit: number = 500): Promise<KlineData[]> {
+    const url = `https://api.binance.com/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
     const data = await this.fetchViaProxy(url);
     return Array.isArray(data) ? data : [];
   }
 
-  async fetchFuturesKlines(symbol: string, interval: string, limit: number = 1000, endTime?: number): Promise<KlineData[]> {
-    let url = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
-    if (endTime) {
-      url += `&endTime=${endTime}`;
-    }
+  async fetchFuturesKlines(symbol: string, interval: string, limit: number = 500): Promise<KlineData[]> {
+    const url = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
     const data = await this.fetchViaProxy(url);
     return Array.isArray(data) ? data : [];
   }
@@ -114,7 +80,8 @@ class BinanceService {
       this.fetchViaProxy(lsUrl)
     ]);
 
-    if (oiJson && lsJson && lsJson.length > 0) {
+    // Validate responses
+    if (oiJson && oiJson.openInterest && lsJson && Array.isArray(lsJson) && lsJson.length > 0) {
       return {
         openInterest: parseFloat(oiJson.openInterest), 
         longShortRatio: parseFloat(lsJson[0].longShortRatio),
@@ -123,7 +90,40 @@ class BinanceService {
     return null;
   }
 
-  // --- WebSocket Streaming ---
+  // --- WebSocket Logic ---
+  
+  connectTicker(symbol: string = 'btcusdt') {
+    if (this.wsTicker) return;
+    // Using standard port 443 for better firewall compatibility
+    this.wsTicker = new WebSocket(`wss://stream.binance.com:443/ws/${symbol}@ticker`);
+    
+    this.wsTicker.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        const ticker: TickerData = {
+          symbol: data.s,
+          price: parseFloat(data.c),
+          percentChange: parseFloat(data.P),
+        };
+        this.tickerSubscribers.forEach(cb => cb(ticker));
+      } catch (e) {
+        // Silent fail on parse error
+      }
+    };
+
+    this.wsTicker.onclose = () => { 
+        this.wsTicker = null;
+        // Reconnect after 5s
+        setTimeout(() => this.connectTicker(symbol), 5000); 
+    };
+  }
+
+  subscribeTicker(callback: TickerCallback) {
+    this.tickerSubscribers.push(callback);
+    return () => { this.tickerSubscribers = this.tickerSubscribers.filter(cb => cb !== callback); };
+  }
+
+  // --- WebSocket Streaming for Klines ---
   
   connectSpotStream(streams: string[]) {
     if (this.wsSpot) {
@@ -131,22 +131,20 @@ class BinanceService {
       this.wsSpot = null;
     }
     const streamString = streams.join('/');
-    // Use standard 443 port
-    this.wsSpot = new WebSocket(`wss://stream.binance.com/stream?streams=${streamString}`);
+    this.wsSpot = new WebSocket(`wss://stream.binance.com:443/stream?streams=${streamString}`);
     
     this.wsSpot.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
         if (msg.data && msg.data.k) {
           const k = msg.data.k;
+          // [time, open, high, low, close, volume, closeTime, quoteVol, trades, takerBase, takerQuote, ignore]
           const klineArray: KlineData = [
             k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
           ];
           this.notifyKline(msg.data.s, k.i, klineArray, 'SPOT');
         }
-      } catch (e) {
-        console.error("WS Spot Parse Error", e);
-      }
+      } catch (e) { console.error(e) }
     };
   }
 
@@ -156,7 +154,6 @@ class BinanceService {
       this.wsFutures = null;
     }
     const streamString = streams.join('/');
-    // Use fstream.binance.com (defaults to 443)
     this.wsFutures = new WebSocket(`wss://fstream.binance.com/stream?streams=${streamString}`);
     
     this.wsFutures.onmessage = (event) => {
@@ -169,9 +166,7 @@ class BinanceService {
           ];
           this.notifyKline(msg.data.s, k.i, klineArray, 'FUTURES');
         }
-      } catch (e) {
-        console.error("WS Futures Parse Error", e);
-      }
+      } catch (e) { console.error(e) }
     };
   }
 

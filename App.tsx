@@ -38,52 +38,73 @@ const App: React.FC = () => {
   const [chartInterval, setChartInterval] = useState('1h');
   const [chartData, setChartData] = useState<KlineData[]>([]);
   const chartIntervalRef = useRef(chartInterval); 
+  
+  // REFS: Store data in ASCENDING order (Oldest at index 0, Newest at end)
   const spotKlinesRef = useRef<Record<string, KlineData[]>>({});
   const futuresKlinesRef = useRef<Record<string, KlineData[]>>({});
 
-  // Fetch Advanced Data (OI, LSR)
+  // 1. Periodic Advanced Data Fetch
   useEffect(() => {
      const fetchAdvanced = async () => {
          const data = await binanceService.fetchAdvancedData();
          if (data) setAdvancedData(data);
      };
      fetchAdvanced();
-     const interval = setInterval(fetchAdvanced, 30000); // Update every 30s
+     const interval = setInterval(fetchAdvanced, 10000); 
      return () => clearInterval(interval);
   }, []);
 
+  // 2. Logic to process rows from Raw Kline Data
   const processRowData = (config: typeof ROW_CONFIGS[0], klinesMap: Record<string, KlineData[]>, currentPrice: number): FlowDataRow => {
     const { label, interval, isMultiDay, days } = config;
     const klines = klinesMap[interval] || [];
+    
     let inflow = 0;
     let totalVolume = 0;
     
-    // Fallback: If no currentPrice is provided, try to use the close price of the most recent kline
+    // Safety check
+    if (klines.length === 0) {
+        return {
+            timeLabel: label, inflow: 0, outflow: 0, netInflow: 0, 
+            netInflowChangePercent: 0, marketCapRatio: 0, priceChangePercent: 0, 
+            interval, isMultiDay, days
+        };
+    }
+
+    // Determine current price from the LATEST kline if live ticker is missing
     let effectivePrice = currentPrice;
-    if (!effectivePrice && klines.length > 0) {
+    if (!effectivePrice) {
         effectivePrice = parseFloat(klines[klines.length - 1][4]);
     }
 
-    let priceChangePercent = 0;
+    // Calculate Inflow/Outflow based on the LATEST N candles
+    // Since klines are ascending, we take from the END (.slice)
+    const countToProcess = (isMultiDay && days) ? days : 1;
+    
+    // Get the relevant slice (last N items)
+    const targetKlines = klines.slice(-countToProcess);
 
-    if (klines.length > 0) {
-      let openPrice = 0;
-      if (isMultiDay && days) {
-        for (let i = 0; i < days && i < klines.length; i++) {
-          // Kline index 10 is Taker buy base asset volume
-          inflow += parseFloat(klines[i][10]);
-          // Kline index 7 is Quote asset volume (Total Volume)
-          totalVolume += parseFloat(klines[i][7]);
-        }
-        openPrice = parseFloat(klines[Math.min(days, klines.length) - 1][1]);
-      } else {
-        inflow = parseFloat(klines[0][10]);
-        totalVolume = parseFloat(klines[0][7]);
-        openPrice = parseFloat(klines[0][1]);
-      }
-      if (openPrice > 0 && effectivePrice > 0) {
-          priceChangePercent = ((effectivePrice - openPrice) / openPrice) * 100;
-      }
+    let openPrice = 0;
+
+    targetKlines.forEach((kline, index) => {
+        // Capture open price of the first candle in our set
+        if (index === 0) openPrice = parseFloat(kline[1]);
+        
+        // Binance Kline Data Mapping:
+        // Index 7: Quote Asset Volume (Total Volume in USDT)
+        // Index 10: Taker Buy Quote Asset Volume (Active Buy Volume in USDT)
+        
+        const vol = parseFloat(kline[7]);
+        const buyVol = parseFloat(kline[10]);
+        
+        totalVolume += vol;
+        inflow += buyVol;
+    });
+
+    // Calculate Price Change % for this period
+    let priceChangePercent = 0;
+    if (openPrice > 0 && effectivePrice > 0) {
+        priceChangePercent = ((effectivePrice - openPrice) / openPrice) * 100;
     }
 
     const outflow = totalVolume - inflow;
@@ -105,109 +126,129 @@ const App: React.FC = () => {
   };
 
   const updateTableData = () => {
-    // We allow update even if ticker is null, as long as we have klines (we can use kline close price)
     const currentPrice = ticker ? ticker.price : 0;
     
+    // Process Spot Data
     const sRows = ROW_CONFIGS.map(cfg => processRowData(cfg, spotKlinesRef.current, currentPrice));
+    
+    // Process Futures Data
     const fRows = ROW_CONFIGS.map(cfg => processRowData(cfg, futuresKlinesRef.current, currentPrice));
     
     setSpotData(sRows);
     setFuturesData(fRows);
+
     if (ticker) {
         setSignals(analyzeMarket(sRows, fRows, ticker, advancedData));
     }
   };
 
+  // 3. Chart Data Management
   useEffect(() => {
     chartIntervalRef.current = chartInterval;
     const fetchChartHistory = async () => {
+      // Fetch 500 candles for chart
       const data = await binanceService.fetchSpotKlines('btcusdt', chartInterval, 500);
       if (data && data.length > 0) {
-        setChartData(data);
-        spotKlinesRef.current[chartInterval] = [...data].reverse();
+        setChartData(data); 
+        spotKlinesRef.current[chartInterval] = data; // Cache for table usage
+        updateTableData(); // Immediately update table with this new data
       }
     };
     fetchChartHistory();
   }, [chartInterval]);
 
+  // 4. Initial Load & Ticker
   useEffect(() => {
-    // 1. Start WebSocket for real-time updates
+    // A. Start Ticker WS
     binanceService.connectTicker();
-    const subTicker = binanceService.subscribeTicker(setTicker);
+    const subTicker = binanceService.subscribeTicker((newTicker) => {
+        setTicker(newTicker);
+    });
 
-    // 2. Initial Data Fetch
-    const fetchData = async () => {
-      
-      // A. Fetch Ticker via REST immediately (Fallback for WS issues)
-      const initialTicker = await binanceService.fetchTicker('btcusdt');
-      if (initialTicker) {
-          setTicker(initialTicker);
-      }
+    // B. Fetch Initial Data for All Table Intervals
+    const initTableData = async () => {
+        // Fallback ticker
+        const t = await binanceService.fetchTicker('btcusdt');
+        if(t) setTicker(t);
 
-      // B. Fetch Historical Klines
-      const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
-      const fetchAll = async (isFutures: boolean) => {
-        const targetRef = isFutures ? futuresKlinesRef : spotKlinesRef;
-        const fetchFn = isFutures ? binanceService.fetchFuturesKlines.bind(binanceService) : binanceService.fetchSpotKlines.bind(binanceService);
+        const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
+        
+        // Fetch Spot
         await Promise.all(intervals.map(async (int) => {
-          const limit = int === '1d' ? 100 : 2; 
-          const data = await fetchFn('btcusdt', int, limit);
-          if (Array.isArray(data)) {
-            targetRef.current[int] = data.reverse(); 
-          }
+             // For tables, we only need a few recent candles. 
+             // 100 is safe to cover "7 days" logic on 1d chart, or enough history for others.
+             const data = await binanceService.fetchSpotKlines('btcusdt', int, 100);
+             if (data.length > 0) spotKlinesRef.current[int] = data;
         }));
-      };
 
-      try {
-        await Promise.all([fetchAll(false), fetchAll(true)]);
-      } catch (e) {
-          console.error("Initial fetch failed", e);
-      } finally {
+        // Fetch Futures
+        await Promise.all(intervals.map(async (int) => {
+             const data = await binanceService.fetchFuturesKlines('btcusdt', int, 100);
+             if (data.length > 0) futuresKlinesRef.current[int] = data;
+        }));
+        
         setIsLoading(false);
-      }
+        updateTableData();
     };
-    fetchData();
+
+    initTableData();
     return () => subTicker();
   }, []);
 
+  // Update table when Ticker updates (real-time price calculation)
   useEffect(() => {
-    // Update table whenever ticker changes OR loading finishes (with initial data)
-    if (!isLoading) updateTableData();
+     if(!isLoading) updateTableData();
   }, [ticker, isLoading, advancedData]);
 
+  // 5. WebSocket Kline Streaming
   useEffect(() => {
     if (isLoading) return;
     const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
     
-    // Connect streams using standard ports
+    // Connect to streams
     binanceService.connectSpotStream(intervals.map(i => `btcusdt@kline_${i}`));
     binanceService.connectFuturesStream(intervals.map(i => `btcusdt@kline_${i}`));
     
     const handleKlineUpdate = (symbol: string, interval: string, data: KlineData, type: string) => {
        const targetRef = type === 'FUTURES' ? futuresKlinesRef : spotKlinesRef;
-       if (targetRef.current[interval]) {
-         const list = targetRef.current[interval];
-         // Safe update: check if exists
-         if (list && list.length > 0) {
-             if (list[0][0] === data[0]) list[0] = data;
-             else { list.unshift(data); list.pop(); }
-         } else {
-             targetRef.current[interval] = [data];
-         }
+       
+       // Initialize if empty
+       if (!targetRef.current[interval]) {
+           targetRef.current[interval] = [data];
+       } else {
+           const list = targetRef.current[interval];
+           // Data is Ascending. Access the LAST element.
+           const lastIdx = list.length - 1;
+           const lastKline = list[lastIdx];
+           
+           if (data[0] === lastKline[0]) {
+               // Update existing candle (still forming)
+               list[lastIdx] = data;
+           } else if (data[0] > lastKline[0]) {
+               // New candle started
+               list.push(data);
+               // Keep array size manageable
+               if (list.length > 500) list.shift();
+           }
        }
        
+       // Update Chart if applicable (Only Spot)
        if (type === 'SPOT' && interval === chartIntervalRef.current) {
          setChartData(prev => {
+            if (prev.length === 0) return [data];
             const next = [...prev];
-            if (next.length === 0) return [data];
             const lastIdx = next.length - 1;
             if (next[lastIdx][0] === data[0]) next[lastIdx] = data;
             else if (data[0] > next[lastIdx][0]) next.push(data);
             return next;
          });
        }
-       updateTableData();
+       
+       // We don't call updateTableData() here on every tick to avoid react render thrashing, 
+       // relying on the Ticker update (1s) to refresh values is usually smoother, 
+       // but we can force it if needed.
     };
+    
     const unsub = binanceService.subscribeKline(handleKlineUpdate);
     return () => unsub();
   }, [isLoading]);
@@ -256,7 +297,6 @@ const App: React.FC = () => {
 
 export default App;
 
-// Helper function needed here if imported elsewhere, but App has import from utils.
 function formatLargeNumber(num: number) {
   return (num / 10000).toFixed(2) + '万'; 
 }
