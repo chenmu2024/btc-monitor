@@ -15,14 +15,30 @@ const BitcoinIcon = () => (
 );
 
 const ROW_CONFIGS = [
+  // Short Term
   { label: '5分钟', interval: '5m' },
   { label: '15分钟', interval: '15m' },
   { label: '30分钟', interval: '30m' },
   { label: '1小时', interval: '1h' },
   { label: '4小时', interval: '4h' },
-  { label: '1天', interval: '1d' },
+  // Medium Term
+  { label: '24小时', interval: '1d' },
   { label: '3天', interval: '1d', isMultiDay: true, days: 3 },
   { label: '7天', interval: '1d', isMultiDay: true, days: 7 },
+  // Long Term
+  { label: '10天', interval: '1d', isMultiDay: true, days: 10 },
+  { label: '15天', interval: '1d', isMultiDay: true, days: 15 },
+  { label: '30天', interval: '1d', isMultiDay: true, days: 30 },
+  { label: '40天', interval: '1d', isMultiDay: true, days: 40 },
+  { label: '50天', interval: '1d', isMultiDay: true, days: 50 },
+  { label: '60天', interval: '1d', isMultiDay: true, days: 60 },
+  { label: '90天', interval: '1d', isMultiDay: true, days: 90 },
+  { label: '120天', interval: '1d', isMultiDay: true, days: 120 },
+  { label: '150天', interval: '1d', isMultiDay: true, days: 150 },
+  { label: '180天', interval: '1d', isMultiDay: true, days: 180 },
+  { label: '1年', interval: '1d', isMultiDay: true, days: 365 },
+  { label: '2年', interval: '1d', isMultiDay: true, days: 730 },
+  { label: '3年', interval: '1d', isMultiDay: true, days: 1095 },
 ];
 
 const BTC_CIRCULATING_SUPPLY = 19750000;
@@ -59,64 +75,79 @@ const App: React.FC = () => {
     const { label, interval, isMultiDay, days } = config;
     const klines = klinesMap[interval] || [];
     
-    let inflow = 0;
-    let totalVolume = 0;
+    // Default Empty Row
+    const emptyRow: FlowDataRow = {
+      timeLabel: label, inflow: 0, outflow: 0, netInflow: 0, 
+      netInflowChangePercent: 0, marketCapRatio: 0, priceChangePercent: 0, 
+      interval, isMultiDay, days
+    };
+
+    if (klines.length === 0) return emptyRow;
+
+    // Helper to calculate Net Inflow for a specific slice of data
+    const calculateStats = (sliceData: KlineData[]) => {
+      let inflow = 0;
+      let totalVolume = 0;
+      let openP = 0;
+      
+      sliceData.forEach((kline, index) => {
+        if (index === 0) openP = parseFloat(kline[1]);
+        const vol = parseFloat(kline[7]);     // Total Volume
+        const buyVol = parseFloat(kline[10]); // Taker Buy Volume
+        totalVolume += vol;
+        inflow += buyVol;
+      });
+
+      return { inflow, totalVolume, openP };
+    };
+
+    // --- Current Period ---
+    const countToProcess = (isMultiDay && days) ? days : 1;
+    const currentSlice = klines.slice(-countToProcess);
+    const currentStats = calculateStats(currentSlice);
+
+    const currentNetInflow = currentStats.inflow - (currentStats.totalVolume - currentStats.inflow);
+
+    // --- Previous Period (for Change %) ---
+    // We need the period immediately before the current one
+    const startPrev = -(countToProcess * 2);
+    const endPrev = -countToProcess;
+    let prevNetInflow = 0;
     
-    // Safety check
-    if (klines.length === 0) {
-        return {
-            timeLabel: label, inflow: 0, outflow: 0, netInflow: 0, 
-            netInflowChangePercent: 0, marketCapRatio: 0, priceChangePercent: 0, 
-            interval, isMultiDay, days
-        };
+    // Only calculate if we have enough data
+    if (klines.length >= countToProcess * 2) {
+       const prevSlice = klines.slice(startPrev, endPrev);
+       const prevStats = calculateStats(prevSlice);
+       prevNetInflow = prevStats.inflow - (prevStats.totalVolume - prevStats.inflow);
     }
 
-    // Determine current price from the LATEST kline if live ticker is missing
+    // --- Net Inflow Change % ---
+    let netInflowChangePercent = 0;
+    if (prevNetInflow !== 0) {
+        netInflowChangePercent = ((currentNetInflow - prevNetInflow) / Math.abs(prevNetInflow)) * 100;
+    }
+
+    // --- Price ---
     let effectivePrice = currentPrice;
     if (!effectivePrice) {
         effectivePrice = parseFloat(klines[klines.length - 1][4]);
     }
 
-    // Calculate Inflow/Outflow based on the LATEST N candles
-    // Since klines are ascending, we take from the END (.slice)
-    const countToProcess = (isMultiDay && days) ? days : 1;
-    
-    // Get the relevant slice (last N items)
-    const targetKlines = klines.slice(-countToProcess);
-
-    let openPrice = 0;
-
-    targetKlines.forEach((kline, index) => {
-        // Capture open price of the first candle in our set
-        if (index === 0) openPrice = parseFloat(kline[1]);
-        
-        // Binance Kline Data Mapping:
-        // Index 7: Quote Asset Volume (Total Volume in USDT)
-        // Index 10: Taker Buy Quote Asset Volume (Active Buy Volume in USDT)
-        
-        const vol = parseFloat(kline[7]);
-        const buyVol = parseFloat(kline[10]);
-        
-        totalVolume += vol;
-        inflow += buyVol;
-    });
-
-    // Calculate Price Change % for this period
     let priceChangePercent = 0;
-    if (openPrice > 0 && effectivePrice > 0) {
-        priceChangePercent = ((effectivePrice - openPrice) / openPrice) * 100;
+    if (currentStats.openP > 0 && effectivePrice > 0) {
+        priceChangePercent = ((effectivePrice - currentStats.openP) / currentStats.openP) * 100;
     }
 
-    const outflow = totalVolume - inflow;
-    const netInflow = inflow - outflow;
-    const marketCapRatio = (effectivePrice * BTC_CIRCULATING_SUPPLY) > 0 ? netInflow / (effectivePrice * BTC_CIRCULATING_SUPPLY) : 0;
+    const marketCapRatio = (effectivePrice * BTC_CIRCULATING_SUPPLY) > 0 
+        ? currentNetInflow / (effectivePrice * BTC_CIRCULATING_SUPPLY) 
+        : 0;
 
     return {
       timeLabel: label,
-      inflow,
-      outflow,
-      netInflow,
-      netInflowChangePercent: 0,
+      inflow: currentStats.inflow,
+      outflow: currentStats.totalVolume - currentStats.inflow,
+      netInflow: currentNetInflow,
+      netInflowChangePercent,
       marketCapRatio,
       priceChangePercent,
       interval,
@@ -146,12 +177,11 @@ const App: React.FC = () => {
   useEffect(() => {
     chartIntervalRef.current = chartInterval;
     const fetchChartHistory = async () => {
-      // Fetch 500 candles for chart
       const data = await binanceService.fetchSpotKlines('btcusdt', chartInterval, 500);
       if (data && data.length > 0) {
         setChartData(data); 
-        spotKlinesRef.current[chartInterval] = data; // Cache for table usage
-        updateTableData(); // Immediately update table with this new data
+        spotKlinesRef.current[chartInterval] = data; 
+        updateTableData();
       }
     };
     fetchChartHistory();
@@ -175,15 +205,17 @@ const App: React.FC = () => {
         
         // Fetch Spot
         await Promise.all(intervals.map(async (int) => {
-             // For tables, we only need a few recent candles. 
-             // 100 is safe to cover "7 days" logic on 1d chart, or enough history for others.
-             const data = await binanceService.fetchSpotKlines('btcusdt', int, 100);
+             // For '1d', we request max possible data (1000 for Spot) to cover long-term periods
+             const limit = int === '1d' ? 1000 : 100;
+             const data = await binanceService.fetchSpotKlines('btcusdt', int, limit);
              if (data.length > 0) spotKlinesRef.current[int] = data;
         }));
 
         // Fetch Futures
         await Promise.all(intervals.map(async (int) => {
-             const data = await binanceService.fetchFuturesKlines('btcusdt', int, 100);
+             // Futures API supports up to 1500 limit, covering 3 years perfectly
+             const limit = int === '1d' ? 1500 : 100;
+             const data = await binanceService.fetchFuturesKlines('btcusdt', int, limit);
              if (data.length > 0) futuresKlinesRef.current[int] = data;
         }));
         
@@ -212,27 +244,22 @@ const App: React.FC = () => {
     const handleKlineUpdate = (symbol: string, interval: string, data: KlineData, type: string) => {
        const targetRef = type === 'FUTURES' ? futuresKlinesRef : spotKlinesRef;
        
-       // Initialize if empty
        if (!targetRef.current[interval]) {
            targetRef.current[interval] = [data];
        } else {
            const list = targetRef.current[interval];
-           // Data is Ascending. Access the LAST element.
            const lastIdx = list.length - 1;
            const lastKline = list[lastIdx];
            
            if (data[0] === lastKline[0]) {
-               // Update existing candle (still forming)
                list[lastIdx] = data;
            } else if (data[0] > lastKline[0]) {
-               // New candle started
                list.push(data);
-               // Keep array size manageable
-               if (list.length > 500) list.shift();
+               // Keep array size manageable but large enough for history (1500)
+               if (list.length > 1500) list.shift();
            }
        }
        
-       // Update Chart if applicable (Only Spot)
        if (type === 'SPOT' && interval === chartIntervalRef.current) {
          setChartData(prev => {
             if (prev.length === 0) return [data];
@@ -243,10 +270,6 @@ const App: React.FC = () => {
             return next;
          });
        }
-       
-       // We don't call updateTableData() here on every tick to avoid react render thrashing, 
-       // relying on the Ticker update (1s) to refresh values is usually smoother, 
-       // but we can force it if needed.
     };
     
     const unsub = binanceService.subscribeKline(handleKlineUpdate);

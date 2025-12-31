@@ -1,10 +1,13 @@
 /**
- * Formats a large number into Chinese units (万, 亿).
- * Example: 12345678 -> 1234.56万, 1234567890 -> 12.34亿
+ * Formats a large number into Chinese units (万, 亿, 万亿).
+ * Example: 12345678 -> 1234.56万, 1234567890 -> 12.34亿, 1234567890000 -> 1.23万亿
  */
 export const formatLargeNumber = (num: number): string => {
   const absNum = Math.abs(num);
-  if (absNum >= 100000000) {
+  
+  if (absNum >= 1000000000000) {
+    return (num / 1000000000000).toFixed(2) + '万亿';
+  } else if (absNum >= 100000000) {
     return (num / 100000000).toFixed(2) + '亿';
   } else if (absNum >= 10000) {
     return (num / 10000).toFixed(2) + '万';
