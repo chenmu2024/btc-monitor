@@ -49,6 +49,14 @@ const App: React.FC = () => {
   const [futuresData, setFuturesData] = useState<FlowDataRow[]>([]);
   const [advancedData, setAdvancedData] = useState<AdvancedMarketData | null>(null);
   const [signals, setSignals] = useState<AnalysisSignal[]>([]);
+  const [historySignals, setHistorySignals] = useState<AnalysisSignal[]>(() => {
+    try {
+      const saved = localStorage.getItem('btc_monitor_history');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
   const [isLoading, setIsLoading] = useState(true);
 
   const [chartInterval, setChartInterval] = useState('1h');
@@ -58,6 +66,11 @@ const App: React.FC = () => {
   // REFS: Store data in ASCENDING order (Oldest at index 0, Newest at end)
   const spotKlinesRef = useRef<Record<string, KlineData[]>>({});
   const futuresKlinesRef = useRef<Record<string, KlineData[]>>({});
+
+  // Persistence for history
+  useEffect(() => {
+    localStorage.setItem('btc_monitor_history', JSON.stringify(historySignals));
+  }, [historySignals]);
 
   // 1. Periodic Advanced Data Fetch
   useEffect(() => {
@@ -109,12 +122,10 @@ const App: React.FC = () => {
     const currentNetInflow = currentStats.inflow - (currentStats.totalVolume - currentStats.inflow);
 
     // --- Previous Period (for Change %) ---
-    // We need the period immediately before the current one
     const startPrev = -(countToProcess * 2);
     const endPrev = -countToProcess;
     let prevNetInflow = 0;
     
-    // Only calculate if we have enough data
     if (klines.length >= countToProcess * 2) {
        const prevSlice = klines.slice(startPrev, endPrev);
        const prevStats = calculateStats(prevSlice);
@@ -169,7 +180,37 @@ const App: React.FC = () => {
     setFuturesData(fRows);
 
     if (ticker) {
-        setSignals(analyzeMarket(sRows, fRows, ticker, advancedData));
+        const newSignals = analyzeMarket(sRows, fRows, ticker, advancedData);
+        setSignals(newSignals);
+
+        // Update History with Deduplication
+        if (newSignals.length > 0) {
+            setHistorySignals(prev => {
+                const next = [...prev];
+                let changed = false;
+                
+                newSignals.forEach(sig => {
+                    // 1. Prevent exact duplicate (same ID/minute)
+                    if (next.some(h => h.id === sig.id)) return;
+
+                    // 2. Prevent semantic duplicate (Same title within 30 mins)
+                    const isDuplicate = next.some(h => 
+                        h.title === sig.title && 
+                        (sig.unixtime - h.unixtime) < 1800 // 1800s = 30 mins
+                    );
+
+                    if (!isDuplicate) {
+                        next.unshift(sig);
+                        changed = true;
+                    }
+                });
+                
+                if (changed) {
+                    return next.slice(0, 100); // Keep max 100 items
+                }
+                return prev;
+            });
+        }
     }
   };
 
@@ -205,7 +246,6 @@ const App: React.FC = () => {
         
         // Fetch Spot
         await Promise.all(intervals.map(async (int) => {
-             // For '1d', we request max possible data (1000 for Spot) to cover long-term periods
              const limit = int === '1d' ? 1000 : 100;
              const data = await binanceService.fetchSpotKlines('btcusdt', int, limit);
              if (data.length > 0) spotKlinesRef.current[int] = data;
@@ -213,7 +253,6 @@ const App: React.FC = () => {
 
         // Fetch Futures
         await Promise.all(intervals.map(async (int) => {
-             // Futures API supports up to 1500 limit, covering 3 years perfectly
              const limit = int === '1d' ? 1500 : 100;
              const data = await binanceService.fetchFuturesKlines('btcusdt', int, limit);
              if (data.length > 0) futuresKlinesRef.current[int] = data;
@@ -227,7 +266,7 @@ const App: React.FC = () => {
     return () => subTicker();
   }, []);
 
-  // Update table when Ticker updates (real-time price calculation)
+  // Update table when Ticker updates
   useEffect(() => {
      if(!isLoading) updateTableData();
   }, [ticker, isLoading, advancedData]);
@@ -237,7 +276,6 @@ const App: React.FC = () => {
     if (isLoading) return;
     const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
     
-    // Connect to streams
     binanceService.connectSpotStream(intervals.map(i => `btcusdt@kline_${i}`));
     binanceService.connectFuturesStream(intervals.map(i => `btcusdt@kline_${i}`));
     
@@ -255,7 +293,6 @@ const App: React.FC = () => {
                list[lastIdx] = data;
            } else if (data[0] > lastKline[0]) {
                list.push(data);
-               // Keep array size manageable but large enough for history (1500)
                if (list.length > 1500) list.shift();
            }
        }
@@ -303,7 +340,7 @@ const App: React.FC = () => {
 
       <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-1 flex flex-col gap-6">
-          <SmartMonitor signals={signals} />
+          <SmartMonitor signals={signals} historySignals={historySignals} />
           <AnalysisGuide />
         </div>
         <div className="lg:col-span-2 flex flex-col gap-6">
