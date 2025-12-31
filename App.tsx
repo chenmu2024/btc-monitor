@@ -1,3 +1,4 @@
+
 import React, { useEffect, useState, useRef } from 'react';
 import { binanceService } from './services/binance';
 import FlowTable from './components/FlowTable';
@@ -5,7 +6,7 @@ import SmartMonitor from './components/SmartMonitor';
 import AnalysisGuide from './components/AnalysisGuide';
 import KlineChart from './components/KlineChart';
 import { analyzeMarket } from './services/analysis';
-import { FlowDataRow, TickerData, KlineData, AnalysisSignal, AdvancedMarketData } from './types';
+import { FlowDataRow, TickerData, KlineData, AnalysisSignal, AdvancedMarketData, OrderBookData } from './types';
 import { getValueColor } from './utils';
 
 const BitcoinIcon = () => (
@@ -48,6 +49,7 @@ const App: React.FC = () => {
   const [spotData, setSpotData] = useState<FlowDataRow[]>([]);
   const [futuresData, setFuturesData] = useState<FlowDataRow[]>([]);
   const [advancedData, setAdvancedData] = useState<AdvancedMarketData | null>(null);
+  const [orderBook, setOrderBook] = useState<OrderBookData | null>(null);
   const [signals, setSignals] = useState<AnalysisSignal[]>([]);
   const [historySignals, setHistorySignals] = useState<AnalysisSignal[]>(() => {
     try {
@@ -64,7 +66,7 @@ const App: React.FC = () => {
   const [chartData, setChartData] = useState<KlineData[]>([]);
   const chartIntervalRef = useRef(chartInterval); 
   
-  // REFS: Store data in ASCENDING order (Oldest at index 0, Newest at end)
+  // REFS: Store data in ASCENDING order
   const spotKlinesRef = useRef<Record<string, KlineData[]>>({});
   const futuresKlinesRef = useRef<Record<string, KlineData[]>>({});
 
@@ -73,11 +75,15 @@ const App: React.FC = () => {
     localStorage.setItem('btc_monitor_history', JSON.stringify(historySignals));
   }, [historySignals]);
 
-  // 1. Periodic Advanced Data Fetch
+  // 1. Periodic Advanced Data Fetch (OI, Ratio, Depth)
   useEffect(() => {
      const fetchAdvanced = async () => {
-         const data = await binanceService.fetchAdvancedData();
-         if (data) setAdvancedData(data);
+         const [adv, depth] = await Promise.all([
+             binanceService.fetchAdvancedData(),
+             binanceService.fetchOrderBook('BTCUSDT', 50)
+         ]);
+         if (adv) setAdvancedData(adv);
+         if (depth) setOrderBook(depth);
      };
      fetchAdvanced();
      const interval = setInterval(fetchAdvanced, 10000); 
@@ -97,7 +103,6 @@ const App: React.FC = () => {
 
     if (klines.length === 0) return emptyRow;
 
-    // Helper to calculate Net Inflow for a specific slice of data
     const calculateStats = (sliceData: KlineData[]) => {
       let inflow = 0;
       let totalVolume = 0;
@@ -105,8 +110,8 @@ const App: React.FC = () => {
       
       sliceData.forEach((kline, index) => {
         if (index === 0) openP = parseFloat(kline[1]);
-        const vol = parseFloat(kline[7]);     // Total Volume (Quote Asset)
-        const buyVol = parseFloat(kline[10]); // Taker Buy Volume (Quote Asset)
+        const vol = parseFloat(kline[7]);     
+        const buyVol = parseFloat(kline[10]); 
         totalVolume += vol;
         inflow += buyVol;
       });
@@ -114,20 +119,13 @@ const App: React.FC = () => {
       return { inflow, totalVolume, openP };
     };
 
-    // --- Current Period ---
     const countToProcess = (isMultiDay && days) ? days : 1;
-    // Binance Spot Limit is 1000 candles. If we request 3 years (1095 days), we just take what we have.
-    // slice(-N) handles N > length gracefully by taking the whole array.
     const currentSlice = klines.slice(-countToProcess);
     const currentStats = calculateStats(currentSlice);
     const currentNetInflow = currentStats.inflow - (currentStats.totalVolume - currentStats.inflow);
 
-    // --- Previous Period (for Change %) ---
-    // STRICT VALIDATION: We only calculate change if we have enough data for the previous period.
-    // Comparing 1000 days vs 0 days is misleading.
     let netInflowChangePercent = 0;
     
-    // We need at least (countToProcess * 2) items to have a full previous period comparison
     if (klines.length >= countToProcess * 2) {
        const startPrev = -(countToProcess * 2);
        const endPrev = -countToProcess;
@@ -140,10 +138,7 @@ const App: React.FC = () => {
            netInflowChangePercent = ((currentNetInflow - prevNetInflow) / Math.abs(prevNetInflow)) * 100;
        }
     } 
-    // If we don't have enough history, we leave percent change as 0 to be honest,
-    // rather than showing a fake -100% or +100%.
 
-    // --- Price ---
     let effectivePrice = currentPrice;
     if (!effectivePrice) {
         effectivePrice = parseFloat(klines[klines.length - 1][4]);
@@ -182,7 +177,16 @@ const App: React.FC = () => {
     setFuturesData(fRows);
 
     if (ticker) {
-        const newSignals = analyzeMarket(sRows, fRows, ticker, advancedData);
+        // Pass orderBook and raw klines (for RSI calc) to analyzer
+        const newSignals = analyzeMarket(
+            sRows, 
+            fRows, 
+            ticker, 
+            advancedData, 
+            orderBook,
+            futuresKlinesRef.current // Use Futures Klines for technical indicators as they are more sensitive
+        );
+        
         setSignals(newSignals);
 
         if (newSignals.length > 0) {
@@ -237,7 +241,6 @@ const App: React.FC = () => {
         const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
         
         await Promise.all(intervals.map(async (int) => {
-             // Fetch max allowed by API to support long term calculations
              const limit = int === '1d' ? 1000 : 100;
              const data = await binanceService.fetchSpotKlines('btcusdt', int, limit);
              if (data.length > 0) spotKlinesRef.current[int] = data;
@@ -259,7 +262,7 @@ const App: React.FC = () => {
 
   useEffect(() => {
      if(!isLoading) updateTableData();
-  }, [ticker, isLoading, advancedData]);
+  }, [ticker, isLoading, advancedData, orderBook]);
 
   // 5. WebSocket Kline Streaming
   useEffect(() => {
@@ -280,11 +283,9 @@ const App: React.FC = () => {
            const lastKline = list[lastIdx];
            
            if (data[0] === lastKline[0]) {
-               list[lastIdx] = data; // Update current candle
+               list[lastIdx] = data; 
            } else if (data[0] > lastKline[0]) {
-               list.push(data); // New candle
-               // Maintain max buffer to allow historical comparison
-               // 1500 is the max we might need for 3 years
+               list.push(data); 
                if (list.length > 1500) list.shift();
            }
        }

@@ -1,3 +1,4 @@
+
 export interface FlowDataRow {
   timeLabel: string;
   inflow: number;
@@ -21,6 +22,16 @@ export interface TickerData {
 export interface AdvancedMarketData {
   openInterest: number; // 持仓量 (Contracts or Coins)
   longShortRatio: number; // 多空人数比
+}
+
+export interface OrderBookLevel {
+  price: number;
+  qty: number;
+}
+
+export interface OrderBookData {
+  bids: OrderBookLevel[];
+  asks: OrderBookLevel[];
 }
 
 export type KlineData = [
@@ -55,8 +66,9 @@ export interface AnalysisSignal {
   unixtime: number; // For chart positioning
   title: string;
   message: string;
-  type: 'SPOT' | 'FUTURES' | 'GENERAL';
+  type: 'SPOT' | 'FUTURES' | 'DEPTH' | 'TECHNICAL';
   severity: SignalSeverity;
+  score: number; // 1 to 5 stars
   tags: string[];
   price?: number;
 }

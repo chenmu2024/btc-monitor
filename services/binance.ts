@@ -1,4 +1,5 @@
-import { TickerData, KlineData, AdvancedMarketData } from '../types';
+
+import { TickerData, KlineData, AdvancedMarketData, OrderBookData } from '../types';
 
 type TickerCallback = (data: TickerData) => void;
 type KlineCallback = (symbol: string, interval: string, data: KlineData, type: string) => void;
@@ -68,6 +69,20 @@ class BinanceService {
     const url = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
     const data = await this.fetchViaProxy(url);
     return Array.isArray(data) ? data : [];
+  }
+
+  // --- REST API: Get Order Book (Depth) ---
+  async fetchOrderBook(symbol: string, limit: number = 20): Promise<OrderBookData | null> {
+    const url = `https://fapi.binance.com/fapi/v1/depth?symbol=${symbol.toUpperCase()}&limit=${limit}`;
+    const data = await this.fetchViaProxy(url);
+
+    if (data && data.bids && data.asks) {
+        return {
+            bids: data.bids.map((item: string[]) => ({ price: parseFloat(item[0]), qty: parseFloat(item[1]) })),
+            asks: data.asks.map((item: string[]) => ({ price: parseFloat(item[0]), qty: parseFloat(item[1]) }))
+        };
+    }
+    return null;
   }
 
   // --- Advanced Data (OI & LS Ratio) ---
