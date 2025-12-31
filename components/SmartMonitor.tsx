@@ -5,6 +5,7 @@ import { AnalysisSignal, SignalSeverity } from '../types';
 interface SmartMonitorProps {
   signals: AnalysisSignal[];
   historySignals: AnalysisSignal[];
+  onSignalClick: (timestamp: number) => void;
 }
 
 const StarRating = ({ score }: { score: number }) => (
@@ -17,14 +18,68 @@ const StarRating = ({ score }: { score: number }) => (
     </div>
 );
 
-const SmartMonitor: React.FC<SmartMonitorProps> = ({ signals, historySignals }) => {
+// Sentiment Dashboard Component
+const SentimentGauge = ({ signals }: { signals: AnalysisSignal[] }) => {
+    // Calculate Weighted Sentiment
+    const sentimentScore = useMemo(() => {
+        if (signals.length === 0) return 50; // Neutral
+        
+        let totalScore = 0;
+        let maxPossible = 0;
+
+        signals.forEach(s => {
+            const weight = s.score;
+            maxPossible += weight;
+            if (s.severity === SignalSeverity.BULLISH) totalScore += weight;
+            else if (s.severity === SignalSeverity.BEARISH) totalScore -= weight;
+        });
+
+        // Normalize to 0-100 range (50 is neutral)
+        // If totalScore is positive, we lean right (50-100). If negative, lean left (0-50).
+        // Cap impact to avoid extreme swings from single signals
+        const normalized = Math.min(Math.max((totalScore / 15) * 50 + 50, 0), 100); 
+        return normalized;
+    }, [signals]);
+
+    const getSentimentLabel = (score: number) => {
+        if (score >= 75) return { text: "极度贪婪", color: "text-[#0ecb81]" };
+        if (score >= 60) return { text: "看多", color: "text-[#0ecb81]" };
+        if (score <= 25) return { text: "极度恐慌", color: "text-[#f6465d]" };
+        if (score <= 40) return { text: "看空", color: "text-[#f6465d]" };
+        return { text: "中性震荡", color: "text-gray-400" };
+    };
+
+    const label = getSentimentLabel(sentimentScore);
+
+    return (
+        <div className="bg-[#161a1e] p-3 rounded mb-4 border border-[#2b3139]">
+            <div className="flex justify-between items-center mb-2">
+                <span className="text-xs text-gray-400 font-bold">宏观情绪仪表盘</span>
+                <span className={`text-xs font-bold ${label.color}`}>{label.text}</span>
+            </div>
+            <div className="relative h-2 bg-[#2b3139] rounded-full overflow-hidden">
+                <div className="absolute top-0 bottom-0 left-0 bg-gradient-to-r from-[#f6465d] via-gray-500 to-[#0ecb81] w-full opacity-30"></div>
+                {/* Pointer */}
+                <div 
+                    className="absolute top-0 bottom-0 w-1 bg-white shadow-[0_0_8px_rgba(255,255,255,0.8)] transition-all duration-500 ease-out"
+                    style={{ left: `${sentimentScore}%` }}
+                ></div>
+            </div>
+            <div className="flex justify-between text-[10px] text-gray-600 mt-1 font-mono">
+                <span>Bearish</span>
+                <span>Bullish</span>
+            </div>
+        </div>
+    );
+};
+
+const SmartMonitor: React.FC<SmartMonitorProps> = ({ signals, historySignals, onSignalClick }) => {
   const [viewMode, setViewMode] = useState<'live' | 'history'>('live');
   const [minScore, setMinScore] = useState<number>(1);
   const [filterType, setFilterType] = useState<string>('ALL'); // ALL, BULLISH, BEARISH
 
   const rawSignals = viewMode === 'live' ? signals : historySignals;
 
-  // Filter Logic
   const displaySignals = useMemo(() => {
     return rawSignals.filter(s => {
         if (s.score < minScore) return false;
@@ -43,46 +98,42 @@ const SmartMonitor: React.FC<SmartMonitorProps> = ({ signals, historySignals }) 
                     <line x1="12" y1="8" x2="12" y2="12"></line>
                     <line x1="12" y1="16" x2="12.01" y2="16"></line>
                 </svg>
-                {viewMode === 'live' 
-                    ? '当前无符合过滤条件的信号' 
-                    : '暂无符合条件的历史记录'
-                }
+                {viewMode === 'live' ? '暂无实时信号' : '暂无历史记录'}
             </div>
         );
      }
 
      return displaySignals.map((signal, idx) => (
-          <div key={`${signal.id}-${idx}`} className={`relative pl-6 border-l-2 last:pb-0 pb-6
+          <div 
+            key={`${signal.id}-${idx}`} 
+            onClick={() => onSignalClick(signal.unixtime)}
+            className={`relative pl-6 border-l-2 last:pb-0 pb-6 cursor-pointer group hover:bg-[#2b3139]/30 transition-colors p-2 rounded-r
             ${signal.severity === SignalSeverity.BULLISH ? 'border-[#0ecb81]/20' : 
               signal.severity === SignalSeverity.BEARISH ? 'border-[#f6465d]/20' : 'border-gray-700'}
           `}>
             {/* Timeline Dot */}
-            <div className={`absolute -left-[9px] top-0 w-4 h-4 rounded-full border-2 border-[#1e2329] shadow-sm z-10
+            <div className={`absolute -left-[9px] top-2 w-4 h-4 rounded-full border-2 border-[#1e2329] shadow-sm z-10 transition-transform group-hover:scale-110
               ${signal.severity === SignalSeverity.BULLISH ? 'bg-[#0ecb81]' : 
                 signal.severity === SignalSeverity.BEARISH ? 'bg-[#f6465d]' : 'bg-gray-500'}
             `}></div>
 
             <div className="flex flex-col gap-1">
-              {/* Header */}
               <div className="flex flex-wrap items-center gap-2 mb-1">
                 <span className="text-gray-400 text-xs font-mono">{signal.timestamp}</span>
-                
-                {/* Type Badge */}
                 <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
                    signal.type === 'FUTURES' ? 'bg-blue-900/30 text-blue-200 border-blue-800' : 
                    signal.type === 'SPOT' ? 'bg-orange-900/30 text-orange-200 border-orange-800' :
                    signal.type === 'DEPTH' ? 'bg-purple-900/30 text-purple-200 border-purple-800' :
+                   signal.type === 'LIQUIDATION' ? 'bg-red-900/30 text-red-200 border-red-800' :
                    'bg-gray-700 text-gray-300 border-gray-600'
                  }`}>
-                  {signal.type === 'FUTURES' ? '合约' : signal.type === 'SPOT' ? '现货' : signal.type === 'DEPTH' ? '深度' : '技术'}
+                  {signal.type === 'FUTURES' ? '合约' : signal.type === 'SPOT' ? '现货' : signal.type === 'DEPTH' ? '深度' : signal.type === 'LIQUIDATION' ? '爆仓' : '技术'}
                 </span>
-
                 <StarRating score={signal.score} />
               </div>
 
-              {/* Title */}
               <div className="flex justify-between items-start">
-                  <h3 className={`text-sm font-bold leading-tight ${
+                  <h3 className={`text-sm font-bold leading-tight group-hover:underline ${
                       signal.score >= 4 ? 'text-[#f0b90b]' : 'text-gray-200'
                   }`}>
                     {signal.title}
@@ -94,12 +145,10 @@ const SmartMonitor: React.FC<SmartMonitorProps> = ({ signals, historySignals }) 
                   )}
               </div>
 
-              {/* Message */}
               <p className="text-gray-400 text-xs leading-relaxed mt-1">
                 {signal.message}
               </p>
 
-              {/* Tags */}
               <div className="flex flex-wrap gap-2 mt-2">
                 {signal.tags.map(tag => (
                   <span key={tag} className="text-[10px] px-1.5 py-0.5 rounded border border-gray-700 text-gray-500 bg-[#2b3139]">
@@ -114,7 +163,6 @@ const SmartMonitor: React.FC<SmartMonitorProps> = ({ signals, historySignals }) 
 
   return (
     <div className="bg-[#1e2329] rounded-lg border border-[#2b3139] shadow-lg flex flex-col h-full max-h-[650px]">
-      {/* Header */}
       <div className="p-4 border-b border-[#2b3139] bg-[#161a1e]">
         <div className="flex justify-between items-center mb-3">
              <h2 className="text-lg font-bold text-gray-100 flex items-center gap-2">
@@ -122,14 +170,15 @@ const SmartMonitor: React.FC<SmartMonitorProps> = ({ signals, historySignals }) 
               智能监控
             </h2>
             
-            {/* View Toggle */}
             <div className="flex bg-[#2b3139] rounded p-0.5">
                 <button onClick={() => setViewMode('live')} className={`px-3 py-1 text-xs rounded transition-all ${viewMode === 'live' ? 'bg-[#474d57] text-white' : 'text-gray-400'}`}>实时</button>
                 <button onClick={() => setViewMode('history')} className={`px-3 py-1 text-xs rounded transition-all ${viewMode === 'history' ? 'bg-[#474d57] text-white' : 'text-gray-400'}`}>历史</button>
             </div>
         </div>
+        
+        {/* New Gauge Component */}
+        <SentimentGauge signals={rawSignals.slice(0, 10)} />
 
-        {/* Filters */}
         <div className="flex flex-wrap gap-2 items-center text-xs">
             <div className="flex items-center gap-1 bg-[#2b3139] px-2 py-1 rounded border border-[#363c45]">
                 <span className="text-gray-400">最低评级:</span>
@@ -163,10 +212,6 @@ const SmartMonitor: React.FC<SmartMonitorProps> = ({ signals, historySignals }) 
 
       <div className="overflow-y-auto p-4 space-y-6 custom-scrollbar flex-1">
         {renderContent()}
-      </div>
-      
-      <div className="p-2 border-t border-[#2b3139] bg-[#161a1e] text-[10px] text-center text-gray-500">
-         信号基于资金流、深度墙及RSI共振计算
       </div>
     </div>
   );

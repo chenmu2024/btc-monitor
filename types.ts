@@ -34,6 +34,14 @@ export interface OrderBookData {
   asks: OrderBookLevel[];
 }
 
+export interface LiquidationEvent {
+  symbol: string;
+  side: 'SELL' | 'BUY'; // SELL means Long Liquidated, BUY means Short Liquidated
+  price: number;
+  qty: number;
+  time: number;
+}
+
 export type KlineData = [
   number, // Open time
   string, // Open
@@ -66,7 +74,7 @@ export interface AnalysisSignal {
   unixtime: number; // For chart positioning
   title: string;
   message: string;
-  type: 'SPOT' | 'FUTURES' | 'DEPTH' | 'TECHNICAL';
+  type: 'SPOT' | 'FUTURES' | 'DEPTH' | 'TECHNICAL' | 'LIQUIDATION';
   severity: SignalSeverity;
   score: number; // 1 to 5 stars
   tags: string[];

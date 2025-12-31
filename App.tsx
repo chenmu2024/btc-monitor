@@ -6,7 +6,7 @@ import SmartMonitor from './components/SmartMonitor';
 import AnalysisGuide from './components/AnalysisGuide';
 import KlineChart from './components/KlineChart';
 import { analyzeMarket } from './services/analysis';
-import { FlowDataRow, TickerData, KlineData, AnalysisSignal, AdvancedMarketData, OrderBookData } from './types';
+import { FlowDataRow, TickerData, KlineData, AnalysisSignal, AdvancedMarketData, OrderBookData, LiquidationEvent } from './types';
 import { getValueColor } from './utils';
 
 const BitcoinIcon = () => (
@@ -16,29 +16,18 @@ const BitcoinIcon = () => (
 );
 
 const ROW_CONFIGS = [
-  // Short Term
   { label: '5分钟', interval: '5m' },
   { label: '15分钟', interval: '15m' },
   { label: '30分钟', interval: '30m' },
   { label: '1小时', interval: '1h' },
   { label: '4小时', interval: '4h' },
-  // Medium Term
   { label: '24小时', interval: '1d' },
   { label: '3天', interval: '1d', isMultiDay: true, days: 3 },
   { label: '7天', interval: '1d', isMultiDay: true, days: 7 },
-  // Long Term
   { label: '10天', interval: '1d', isMultiDay: true, days: 10 },
-  { label: '15天', interval: '1d', isMultiDay: true, days: 15 },
   { label: '30天', interval: '1d', isMultiDay: true, days: 30 },
-  { label: '40天', interval: '1d', isMultiDay: true, days: 40 },
-  { label: '50天', interval: '1d', isMultiDay: true, days: 50 },
-  { label: '60天', interval: '1d', isMultiDay: true, days: 60 },
   { label: '90天', interval: '1d', isMultiDay: true, days: 90 },
-  { label: '120天', interval: '1d', isMultiDay: true, days: 120 },
-  { label: '150天', interval: '1d', isMultiDay: true, days: 150 },
-  { label: '180天', interval: '1d', isMultiDay: true, days: 180 },
   { label: '1年', interval: '1d', isMultiDay: true, days: 365 },
-  { label: '2年', interval: '1d', isMultiDay: true, days: 730 },
   { label: '3年', interval: '1d', isMultiDay: true, days: 1095 },
 ];
 
@@ -55,27 +44,29 @@ const App: React.FC = () => {
     try {
       const saved = localStorage.getItem('btc_monitor_history');
       return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
+    } catch { return []; }
   });
   const [isLoading, setIsLoading] = useState(true);
   const [isLive, setIsLive] = useState(false);
+  
+  // Interaction State
+  const [focusTimestamp, setFocusTimestamp] = useState<number | null>(null);
 
   const [chartInterval, setChartInterval] = useState('1h');
   const [chartData, setChartData] = useState<KlineData[]>([]);
   const chartIntervalRef = useRef(chartInterval); 
   
-  // REFS: Store data in ASCENDING order
+  // REFS
   const spotKlinesRef = useRef<Record<string, KlineData[]>>({});
   const futuresKlinesRef = useRef<Record<string, KlineData[]>>({});
+  const liquidationsRef = useRef<LiquidationEvent[]>([]);
 
-  // Persistence for history
+  // Persistence
   useEffect(() => {
     localStorage.setItem('btc_monitor_history', JSON.stringify(historySignals));
   }, [historySignals]);
 
-  // 1. Periodic Advanced Data Fetch (OI, Ratio, Depth)
+  // 1. Periodic Advanced Data
   useEffect(() => {
      const fetchAdvanced = async () => {
          const [adv, depth] = await Promise.all([
@@ -90,7 +81,7 @@ const App: React.FC = () => {
      return () => clearInterval(interval);
   }, []);
 
-  // 2. Logic to process rows from Raw Kline Data
+  // 2. Logic: Process Rows
   const processRowData = (config: typeof ROW_CONFIGS[0], klinesMap: Record<string, KlineData[]>, currentPrice: number): FlowDataRow => {
     const { label, interval, isMultiDay, days } = config;
     const klines = klinesMap[interval] || [];
@@ -107,7 +98,6 @@ const App: React.FC = () => {
       let inflow = 0;
       let totalVolume = 0;
       let openP = 0;
-      
       sliceData.forEach((kline, index) => {
         if (index === 0) openP = parseFloat(kline[1]);
         const vol = parseFloat(kline[7]);     
@@ -115,7 +105,6 @@ const App: React.FC = () => {
         totalVolume += vol;
         inflow += buyVol;
       });
-
       return { inflow, totalVolume, openP };
     };
 
@@ -125,24 +114,19 @@ const App: React.FC = () => {
     const currentNetInflow = currentStats.inflow - (currentStats.totalVolume - currentStats.inflow);
 
     let netInflowChangePercent = 0;
-    
     if (klines.length >= countToProcess * 2) {
        const startPrev = -(countToProcess * 2);
        const endPrev = -countToProcess;
-       
        const prevSlice = klines.slice(startPrev, endPrev);
        const prevStats = calculateStats(prevSlice);
        const prevNetInflow = prevStats.inflow - (prevStats.totalVolume - prevStats.inflow);
-       
        if (prevNetInflow !== 0) {
            netInflowChangePercent = ((currentNetInflow - prevNetInflow) / Math.abs(prevNetInflow)) * 100;
        }
     } 
 
     let effectivePrice = currentPrice;
-    if (!effectivePrice) {
-        effectivePrice = parseFloat(klines[klines.length - 1][4]);
-    }
+    if (!effectivePrice) effectivePrice = parseFloat(klines[klines.length - 1][4]);
 
     let priceChangePercent = 0;
     if (currentStats.openP > 0 && effectivePrice > 0) {
@@ -177,14 +161,14 @@ const App: React.FC = () => {
     setFuturesData(fRows);
 
     if (ticker) {
-        // Pass orderBook and raw klines (for RSI calc) to analyzer
         const newSignals = analyzeMarket(
             sRows, 
             fRows, 
             ticker, 
             advancedData, 
             orderBook,
-            futuresKlinesRef.current // Use Futures Klines for technical indicators as they are more sensitive
+            futuresKlinesRef.current,
+            liquidationsRef.current
         );
         
         setSignals(newSignals);
@@ -193,7 +177,6 @@ const App: React.FC = () => {
             setHistorySignals(prev => {
                 const next = [...prev];
                 let changed = false;
-                
                 newSignals.forEach(sig => {
                     if (next.some(h => h.id === sig.id)) return;
                     const isDuplicate = next.some(h => 
@@ -212,7 +195,7 @@ const App: React.FC = () => {
     }
   };
 
-  // 3. Chart Data Management
+  // 3. Chart History
   useEffect(() => {
     chartIntervalRef.current = chartInterval;
     const fetchChartHistory = async () => {
@@ -226,7 +209,7 @@ const App: React.FC = () => {
     fetchChartHistory();
   }, [chartInterval]);
 
-  // 4. Initial Load & Ticker
+  // 4. Initial Load
   useEffect(() => {
     binanceService.connectTicker();
     const subTicker = binanceService.subscribeTicker((newTicker) => {
@@ -264,14 +247,16 @@ const App: React.FC = () => {
      if(!isLoading) updateTableData();
   }, [ticker, isLoading, advancedData, orderBook]);
 
-  // 5. WebSocket Kline Streaming
+  // 5. WebSocket (Klines + Liquidation)
   useEffect(() => {
     if (isLoading) return;
     const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
     
     binanceService.connectSpotStream(intervals.map(i => `btcusdt@kline_${i}`));
     binanceService.connectFuturesStream(intervals.map(i => `btcusdt@kline_${i}`));
+    binanceService.connectLiquidationStream('btcusdt');
     
+    // Kline Handler
     const handleKlineUpdate = (symbol: string, interval: string, data: KlineData, type: string) => {
        const targetRef = type === 'FUTURES' ? futuresKlinesRef : spotKlinesRef;
        
@@ -301,9 +286,24 @@ const App: React.FC = () => {
          });
        }
     };
+
+    // Liquidation Handler
+    const handleLiquidation = (liq: LiquidationEvent) => {
+        liquidationsRef.current.push(liq);
+        // Keep only last 5 minutes of liquidations in memory to avoid overflow
+        const cutoff = Date.now() - 300000;
+        if (liquidationsRef.current.length > 200 || liquidationsRef.current[0].time < cutoff) {
+             liquidationsRef.current = liquidationsRef.current.filter(l => l.time > cutoff);
+        }
+    };
     
-    const unsub = binanceService.subscribeKline(handleKlineUpdate);
-    return () => unsub();
+    const unsubKline = binanceService.subscribeKline(handleKlineUpdate);
+    const unsubLiq = binanceService.subscribeLiquidation(handleLiquidation);
+
+    return () => {
+        unsubKline();
+        unsubLiq();
+    };
   }, [isLoading]);
 
   return (
@@ -339,11 +339,21 @@ const App: React.FC = () => {
 
       <div className="max-w-7xl mx-auto w-full grid grid-cols-1 lg:grid-cols-3 gap-6 flex-1">
         <div className="lg:col-span-1 flex flex-col gap-6">
-          <SmartMonitor signals={signals} historySignals={historySignals} />
+          <SmartMonitor 
+            signals={signals} 
+            historySignals={historySignals} 
+            onSignalClick={(ts) => setFocusTimestamp(ts)} 
+          />
           <AnalysisGuide />
         </div>
         <div className="lg:col-span-2 flex flex-col gap-6">
-           <KlineChart data={chartData} interval={chartInterval} onIntervalChange={setChartInterval} signals={signals} />
+           <KlineChart 
+             data={chartData} 
+             interval={chartInterval} 
+             onIntervalChange={setChartInterval} 
+             signals={signals}
+             focusTimestamp={focusTimestamp}
+           />
            <div className="grid grid-cols-1 gap-6">
             <FlowTable title="合约资金 (Futures - Realtime)" icon={<BitcoinIcon />} data={futuresData} />
             <FlowTable title="现货资金 (Spot - Realtime)" icon={<BitcoinIcon />} data={spotData} />

@@ -1,16 +1,19 @@
 
-import { TickerData, KlineData, AdvancedMarketData, OrderBookData } from '../types';
+import { TickerData, KlineData, AdvancedMarketData, OrderBookData, LiquidationEvent } from '../types';
 
 type TickerCallback = (data: TickerData) => void;
 type KlineCallback = (symbol: string, interval: string, data: KlineData, type: string) => void;
+type LiquidationCallback = (data: LiquidationEvent) => void;
 
 class BinanceService {
   private wsTicker: WebSocket | null = null;
   private wsSpot: WebSocket | null = null;
   private wsFutures: WebSocket | null = null;
+  private wsLiquidation: WebSocket | null = null;
   
   private tickerSubscribers: TickerCallback[] = [];
   private klineSubscribers: KlineCallback[] = [];
+  private liquidationSubscribers: LiquidationCallback[] = [];
 
   // --- Proxy Helper ---
   private async fetchViaProxy(targetUrl: string): Promise<any> {
@@ -192,6 +195,40 @@ class BinanceService {
 
   private notifyKline(symbol: string, interval: string, data: KlineData, type: string) {
     this.klineSubscribers.forEach(cb => cb(symbol, interval, data, type));
+  }
+
+  // --- WebSocket Liquidation Stream ---
+  connectLiquidationStream(symbol: string = 'btcusdt') {
+    if (this.wsLiquidation) return;
+    // Liquidation stream is on fstream
+    this.wsLiquidation = new WebSocket(`wss://fstream.binance.com/ws/${symbol}@forceOrder`);
+
+    this.wsLiquidation.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.e === 'forceOrder') {
+          const o = msg.o;
+          const eventData: LiquidationEvent = {
+            symbol: o.s,
+            side: o.S, // SELL = Long Liquidated, BUY = Short Liquidated
+            price: parseFloat(o.ap),
+            qty: parseFloat(o.q),
+            time: msg.E
+          };
+          this.liquidationSubscribers.forEach(cb => cb(eventData));
+        }
+      } catch (e) { console.error(e) }
+    };
+
+    this.wsLiquidation.onclose = () => {
+        this.wsLiquidation = null;
+        setTimeout(() => this.connectLiquidationStream(symbol), 5000);
+    }
+  }
+
+  subscribeLiquidation(callback: LiquidationCallback) {
+    this.liquidationSubscribers.push(callback);
+    return () => { this.liquidationSubscribers = this.liquidationSubscribers.filter(cb => cb !== callback); };
   }
 }
 
