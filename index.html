@@ -4,7 +4,6 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>BTC 资金监控</title>
-    <!-- Tailwind CSS (CDN is fine for simplicity, but package is better. Keeping CDN for now to reduce config complexity) -->
     <script src="https://cdn.tailwindcss.com"></script>
     <style>
       body {
@@ -30,19 +29,19 @@
   <script type="importmap">
 {
   "imports": {
-    "react/": "https://esm.sh/react@^19.2.3/",
     "react": "https://esm.sh/react@^19.2.3",
     "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
-    "@vitejs/plugin-react": "https://esm.sh/@vitejs/plugin-react@^5.1.2",
+    "react/": "https://esm.sh/react@^19.2.3/",
     "lightweight-charts": "https://esm.sh/lightweight-charts@^5.1.0",
-    "vite": "https://esm.sh/vite@^7.3.0"
+    "vite": "https://esm.sh/vite@^7.3.0",
+    "@vitejs/plugin-react": "https://esm.sh/@vitejs/plugin-react@^5.1.2"
   }
 }
 </script>
 </head>
   <body>
     <div id="root"></div>
-    <!-- Point to the local source file for Vite to bundle -->
-    <script type="module" src="/src/index.tsx"></script>
+    <!-- Script path updated to root directory -->
+    <script type="module" src="/index.tsx"></script>
   </body>
 </html>

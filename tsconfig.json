@@ -16,5 +16,6 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["."],
+  "exclude": ["node_modules", "dist", "functions", "api", "public"]
 }
