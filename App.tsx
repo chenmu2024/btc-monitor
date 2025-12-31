@@ -1,0 +1,221 @@
+import React, { useEffect, useState, useRef } from 'react';
+import { binanceService } from './services/binance';
+import FlowTable from './components/FlowTable';
+import SmartMonitor from './components/SmartMonitor';
+import AnalysisGuide from './components/AnalysisGuide';
+import KlineChart from './components/KlineChart';
+import { analyzeMarket } from './services/analysis';
+import { FlowDataRow, TickerData, KlineData, AnalysisSignal, AdvancedMarketData } from './types';
+import { getValueColor } from './utils';
+
+const BitcoinIcon = () => (
+  <svg width="24" height="24" viewBox="0 0 32 32" fill="currentColor">
+    <path d="M16 32C7.163 32 0 24.837 0 16S7.163 0 16 0s16 7.163 16 16-7.163 16-16 16zm7.361-19.782c.288-1.923-.846-2.956-2.285-3.64l.467-1.873-1.815-.452-.455 1.823c-.477-.119-.968-.225-1.46-.328l.458-1.83-1.815-.453-.469 1.876c-.397-.09-.788-.179-1.171-.27l-2.528.632-.544 2.18s1.516.347 1.484.368c.828.207.978.756.953 1.191l-1.353 5.426c.081.021.186.05.302.096-.096-.024-.199-.05-.308-.077l-.968 3.882c-.073.491-.522 1.229-1.362 1.02l-1.49-.372-.98 2.257 2.37.592c.655.163 1.294.336 1.928.494l-.474 1.903 1.815.452.472-1.894c.499.136.985.258 1.465.378l-.47 1.884 1.814.453.477-1.913c3.097.587 5.429.35 6.41-2.454.789-2.256-.039-3.557-1.666-4.406 1.184-.273 2.076-1.052 2.315-2.66zm-4.14 5.795c-.564 2.264-4.381 1.04-5.619.731l1.002-4.017c1.238.309 5.216.92 4.617 3.286zm.56-5.817c-.516 2.067-3.704.954-4.739.696l.908-3.641c1.035.258 4.359.74 3.831 2.945z" />
+  </svg>
+);
+
+const ROW_CONFIGS = [
+  { label: '5分钟', interval: '5m' },
+  { label: '15分钟', interval: '15m' },
+  { label: '30分钟', interval: '30m' },
+  { label: '1小时', interval: '1h' },
+  { label: '4小时', interval: '4h' },
+  { label: '1天', interval: '1d' },
+  { label: '3天', interval: '1d', isMultiDay: true, days: 3 },
+  { label: '7天', interval: '1d', isMultiDay: true, days: 7 },
+];
+
+const BTC_CIRCULATING_SUPPLY = 19750000;
+
+const App: React.FC = () => {
+  const [ticker, setTicker] = useState<TickerData | null>(null);
+  const [spotData, setSpotData] = useState<FlowDataRow[]>([]);
+  const [futuresData, setFuturesData] = useState<FlowDataRow[]>([]);
+  const [advancedData, setAdvancedData] = useState<AdvancedMarketData | null>(null);
+  const [signals, setSignals] = useState<AnalysisSignal[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+
+  const [chartInterval, setChartInterval] = useState('1h');
+  const [chartData, setChartData] = useState<KlineData[]>([]);
+  const chartIntervalRef = useRef(chartInterval); 
+  const spotKlinesRef = useRef<Record<string, KlineData[]>>({});
+  const futuresKlinesRef = useRef<Record<string, KlineData[]>>({});
+
+  // Fetch Advanced Data (OI, LSR)
+  useEffect(() => {
+     const fetchAdvanced = async () => {
+         const data = await binanceService.fetchAdvancedData();
+         if (data) setAdvancedData(data);
+     };
+     fetchAdvanced();
+     const interval = setInterval(fetchAdvanced, 30000); // Update every 30s
+     return () => clearInterval(interval);
+  }, []);
+
+  const processRowData = (config: typeof ROW_CONFIGS[0], klinesMap: Record<string, KlineData[]>, currentPrice: number): FlowDataRow => {
+    const { label, interval, isMultiDay, days } = config;
+    const klines = klinesMap[interval] || [];
+    let inflow = 0;
+    let totalVolume = 0;
+    let prevNetInflow = 0; 
+    let priceChangePercent = 0;
+
+    if (klines.length > 0) {
+      let openPrice = 0;
+      if (isMultiDay && days) {
+        for (let i = 0; i < days && i < klines.length; i++) {
+          inflow += parseFloat(klines[i][10]);
+          totalVolume += parseFloat(klines[i][7]);
+        }
+        openPrice = parseFloat(klines[Math.min(days, klines.length) - 1][1]);
+      } else {
+        inflow = parseFloat(klines[0][10]);
+        totalVolume = parseFloat(klines[0][7]);
+        openPrice = parseFloat(klines[0][1]);
+      }
+      if (openPrice > 0) priceChangePercent = ((currentPrice - openPrice) / openPrice) * 100;
+    }
+
+    const outflow = totalVolume - inflow;
+    const netInflow = inflow - outflow;
+    const marketCapRatio = currentPrice * BTC_CIRCULATING_SUPPLY > 0 ? netInflow / (currentPrice * BTC_CIRCULATING_SUPPLY) : 0;
+
+    return {
+      timeLabel: label,
+      inflow,
+      outflow,
+      netInflow,
+      netInflowChangePercent: 0,
+      marketCapRatio,
+      priceChangePercent,
+      interval,
+      isMultiDay,
+      days
+    };
+  };
+
+  const updateTableData = () => {
+    if (!ticker) return;
+    const sRows = ROW_CONFIGS.map(cfg => processRowData(cfg, spotKlinesRef.current, ticker.price));
+    const fRows = ROW_CONFIGS.map(cfg => processRowData(cfg, futuresKlinesRef.current, ticker.price));
+    setSpotData(sRows);
+    setFuturesData(fRows);
+    setSignals(analyzeMarket(sRows, fRows, ticker, advancedData));
+  };
+
+  useEffect(() => {
+    chartIntervalRef.current = chartInterval;
+    const fetchChartHistory = async () => {
+      const data = await binanceService.fetchSpotKlines('btcusdt', chartInterval, 500);
+      setChartData(data);
+      spotKlinesRef.current[chartInterval] = [...data].reverse();
+    };
+    fetchChartHistory();
+  }, [chartInterval]);
+
+  useEffect(() => {
+    binanceService.connectTicker();
+    const subTicker = binanceService.subscribeTicker(setTicker);
+
+    const fetchData = async () => {
+      const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
+      const fetchAll = async (isFutures: boolean) => {
+        const targetRef = isFutures ? futuresKlinesRef : spotKlinesRef;
+        const fetchFn = isFutures ? binanceService.fetchFuturesKlines.bind(binanceService) : binanceService.fetchSpotKlines.bind(binanceService);
+        await Promise.all(intervals.map(async (int) => {
+          const limit = int === '1d' ? 100 : 2; 
+          const data = await fetchFn('btcusdt', int, limit);
+          targetRef.current[int] = data.reverse(); 
+        }));
+      };
+
+      try {
+        await Promise.all([fetchAll(false), fetchAll(true)]);
+      } finally {
+        setIsLoading(false);
+      }
+    };
+    fetchData();
+    return () => subTicker();
+  }, []);
+
+  useEffect(() => {
+    if (ticker && !isLoading) updateTableData();
+  }, [ticker, isLoading, advancedData]);
+
+  useEffect(() => {
+    if (isLoading) return;
+    const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
+    binanceService.connectSpotStream(intervals.map(i => `btcusdt@kline_${i}`));
+    binanceService.connectFuturesStream(intervals.map(i => `btcusdt@kline_${i}`));
+    
+    const handleKlineUpdate = (symbol: string, interval: string, data: KlineData, type: string) => {
+       const targetRef = type === 'FUTURES' ? futuresKlinesRef : spotKlinesRef;
+       if (targetRef.current[interval]) {
+         const list = targetRef.current[interval];
+         if (list[0][0] === data[0]) list[0] = data;
+         else { list.unshift(data); list.pop(); }
+       }
+       if (type === 'SPOT' && interval === chartIntervalRef.current) {
+         setChartData(prev => {
+            const next = [...prev];
+            const lastIdx = next.length - 1;
+            if (next[lastIdx][0] === data[0]) next[lastIdx] = data;
+            else if (data[0] > next[lastIdx][0]) next.push(data);
+            return next;
+         });
+       }
+       updateTableData();
+    };
+    const unsub = binanceService.subscribeKline(handleKlineUpdate);
+    return () => unsub();
+  }, [isLoading]);
+
+  return (
+    <div className="min-h-screen bg-[#0b0e11] p-4 md:p-8">
+      <div className="max-w-7xl mx-auto mb-6">
+        <div className="flex flex-col md:flex-row justify-between items-center bg-[#1e2329] p-4 rounded-lg border border-[#2b3139]">
+          <div className="flex items-center gap-4">
+            <div className="text-[#f0b90b] bg-[#2b3139] p-2 rounded-full"><BitcoinIcon /></div>
+            <div>
+              <h1 className="text-xl font-bold text-gray-100">BTC / USDT 资金智能监控</h1>
+              <div className="flex gap-4 mt-1 text-xs text-gray-400">
+                <span>持仓量(OI): {advancedData ? formatLargeNumber(advancedData.openInterest) : '--'}</span>
+                <span>多空比: {advancedData ? advancedData.longShortRatio.toFixed(2) : '--'}</span>
+              </div>
+            </div>
+          </div>
+          <div className="text-right">
+            <div className={`text-2xl font-mono font-bold ${getValueColor(ticker?.percentChange || 0)}`}>
+              {ticker ? `$${ticker.price.toLocaleString()}` : '...'}
+            </div>
+            <div className={`text-sm font-medium ${getValueColor(ticker?.percentChange || 0)}`}>
+              {ticker ? `${ticker.percentChange > 0 ? '+' : ''}${ticker.percentChange.toFixed(2)}%` : '--'}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-1 flex flex-col gap-6">
+          <SmartMonitor signals={signals} />
+          <AnalysisGuide />
+        </div>
+        <div className="lg:col-span-2 flex flex-col gap-6">
+           <KlineChart data={chartData} interval={chartInterval} onIntervalChange={setChartInterval} signals={signals} />
+           <div className="grid grid-cols-1 gap-6">
+            <FlowTable title="合约资金 (Futures)" icon={<BitcoinIcon />} data={futuresData} />
+            <FlowTable title="现货资金 (Spot)" icon={<BitcoinIcon />} data={spotData} />
+           </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default App;
+
+// Helper function needed here if imported elsewhere, but App has import from utils.
+function formatLargeNumber(num: number) {
+  return (num / 10000).toFixed(2) + '万'; 
+}
