@@ -58,6 +58,7 @@ const App: React.FC = () => {
     }
   });
   const [isLoading, setIsLoading] = useState(true);
+  const [isLive, setIsLive] = useState(false);
 
   const [chartInterval, setChartInterval] = useState('1h');
   const [chartData, setChartData] = useState<KlineData[]>([]);
@@ -88,7 +89,6 @@ const App: React.FC = () => {
     const { label, interval, isMultiDay, days } = config;
     const klines = klinesMap[interval] || [];
     
-    // Default Empty Row
     const emptyRow: FlowDataRow = {
       timeLabel: label, inflow: 0, outflow: 0, netInflow: 0, 
       netInflowChangePercent: 0, marketCapRatio: 0, priceChangePercent: 0, 
@@ -105,8 +105,8 @@ const App: React.FC = () => {
       
       sliceData.forEach((kline, index) => {
         if (index === 0) openP = parseFloat(kline[1]);
-        const vol = parseFloat(kline[7]);     // Total Volume
-        const buyVol = parseFloat(kline[10]); // Taker Buy Volume
+        const vol = parseFloat(kline[7]);     // Total Volume (Quote Asset)
+        const buyVol = parseFloat(kline[10]); // Taker Buy Volume (Quote Asset)
         totalVolume += vol;
         inflow += buyVol;
       });
@@ -116,27 +116,32 @@ const App: React.FC = () => {
 
     // --- Current Period ---
     const countToProcess = (isMultiDay && days) ? days : 1;
+    // Binance Spot Limit is 1000 candles. If we request 3 years (1095 days), we just take what we have.
+    // slice(-N) handles N > length gracefully by taking the whole array.
     const currentSlice = klines.slice(-countToProcess);
     const currentStats = calculateStats(currentSlice);
-
     const currentNetInflow = currentStats.inflow - (currentStats.totalVolume - currentStats.inflow);
 
     // --- Previous Period (for Change %) ---
-    const startPrev = -(countToProcess * 2);
-    const endPrev = -countToProcess;
-    let prevNetInflow = 0;
+    // STRICT VALIDATION: We only calculate change if we have enough data for the previous period.
+    // Comparing 1000 days vs 0 days is misleading.
+    let netInflowChangePercent = 0;
     
+    // We need at least (countToProcess * 2) items to have a full previous period comparison
     if (klines.length >= countToProcess * 2) {
+       const startPrev = -(countToProcess * 2);
+       const endPrev = -countToProcess;
+       
        const prevSlice = klines.slice(startPrev, endPrev);
        const prevStats = calculateStats(prevSlice);
-       prevNetInflow = prevStats.inflow - (prevStats.totalVolume - prevStats.inflow);
-    }
-
-    // --- Net Inflow Change % ---
-    let netInflowChangePercent = 0;
-    if (prevNetInflow !== 0) {
-        netInflowChangePercent = ((currentNetInflow - prevNetInflow) / Math.abs(prevNetInflow)) * 100;
-    }
+       const prevNetInflow = prevStats.inflow - (prevStats.totalVolume - prevStats.inflow);
+       
+       if (prevNetInflow !== 0) {
+           netInflowChangePercent = ((currentNetInflow - prevNetInflow) / Math.abs(prevNetInflow)) * 100;
+       }
+    } 
+    // If we don't have enough history, we leave percent change as 0 to be honest,
+    // rather than showing a fake -100% or +100%.
 
     // --- Price ---
     let effectivePrice = currentPrice;
@@ -170,10 +175,7 @@ const App: React.FC = () => {
   const updateTableData = () => {
     const currentPrice = ticker ? ticker.price : 0;
     
-    // Process Spot Data
     const sRows = ROW_CONFIGS.map(cfg => processRowData(cfg, spotKlinesRef.current, currentPrice));
-    
-    // Process Futures Data
     const fRows = ROW_CONFIGS.map(cfg => processRowData(cfg, futuresKlinesRef.current, currentPrice));
     
     setSpotData(sRows);
@@ -183,31 +185,23 @@ const App: React.FC = () => {
         const newSignals = analyzeMarket(sRows, fRows, ticker, advancedData);
         setSignals(newSignals);
 
-        // Update History with Deduplication
         if (newSignals.length > 0) {
             setHistorySignals(prev => {
                 const next = [...prev];
                 let changed = false;
                 
                 newSignals.forEach(sig => {
-                    // 1. Prevent exact duplicate (same ID/minute)
                     if (next.some(h => h.id === sig.id)) return;
-
-                    // 2. Prevent semantic duplicate (Same title within 30 mins)
                     const isDuplicate = next.some(h => 
                         h.title === sig.title && 
-                        (sig.unixtime - h.unixtime) < 1800 // 1800s = 30 mins
+                        (sig.unixtime - h.unixtime) < 1800 
                     );
-
                     if (!isDuplicate) {
                         next.unshift(sig);
                         changed = true;
                     }
                 });
-                
-                if (changed) {
-                    return next.slice(0, 100); // Keep max 100 items
-                }
+                if (changed) return next.slice(0, 100); 
                 return prev;
             });
         }
@@ -230,28 +224,25 @@ const App: React.FC = () => {
 
   // 4. Initial Load & Ticker
   useEffect(() => {
-    // A. Start Ticker WS
     binanceService.connectTicker();
     const subTicker = binanceService.subscribeTicker((newTicker) => {
         setTicker(newTicker);
+        setIsLive(true);
     });
 
-    // B. Fetch Initial Data for All Table Intervals
     const initTableData = async () => {
-        // Fallback ticker
         const t = await binanceService.fetchTicker('btcusdt');
         if(t) setTicker(t);
 
         const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
         
-        // Fetch Spot
         await Promise.all(intervals.map(async (int) => {
+             // Fetch max allowed by API to support long term calculations
              const limit = int === '1d' ? 1000 : 100;
              const data = await binanceService.fetchSpotKlines('btcusdt', int, limit);
              if (data.length > 0) spotKlinesRef.current[int] = data;
         }));
 
-        // Fetch Futures
         await Promise.all(intervals.map(async (int) => {
              const limit = int === '1d' ? 1500 : 100;
              const data = await binanceService.fetchFuturesKlines('btcusdt', int, limit);
@@ -266,7 +257,6 @@ const App: React.FC = () => {
     return () => subTicker();
   }, []);
 
-  // Update table when Ticker updates
   useEffect(() => {
      if(!isLoading) updateTableData();
   }, [ticker, isLoading, advancedData]);
@@ -290,9 +280,11 @@ const App: React.FC = () => {
            const lastKline = list[lastIdx];
            
            if (data[0] === lastKline[0]) {
-               list[lastIdx] = data;
+               list[lastIdx] = data; // Update current candle
            } else if (data[0] > lastKline[0]) {
-               list.push(data);
+               list.push(data); // New candle
+               // Maintain max buffer to allow historical comparison
+               // 1500 is the max we might need for 3 years
                if (list.length > 1500) list.shift();
            }
        }
@@ -314,13 +306,19 @@ const App: React.FC = () => {
   }, [isLoading]);
 
   return (
-    <div className="min-h-screen bg-[#0b0e11] p-4 md:p-8">
-      <div className="max-w-7xl mx-auto mb-6">
+    <div className="min-h-screen bg-[#0b0e11] p-4 md:p-8 flex flex-col">
+      <div className="max-w-7xl mx-auto w-full mb-6">
         <div className="flex flex-col md:flex-row justify-between items-center bg-[#1e2329] p-4 rounded-lg border border-[#2b3139]">
           <div className="flex items-center gap-4">
             <div className="text-[#f0b90b] bg-[#2b3139] p-2 rounded-full"><BitcoinIcon /></div>
             <div>
-              <h1 className="text-xl font-bold text-gray-100">BTC / USDT 资金智能监控</h1>
+              <h1 className="text-xl font-bold text-gray-100 flex items-center gap-2">
+                BTC / USDT 资金智能监控
+                {isLive && <span className="flex h-2 w-2 relative">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
+                </span>}
+              </h1>
               <div className="flex gap-4 mt-1 text-xs text-gray-400">
                 <span>持仓量(OI): {advancedData ? formatLargeNumber(advancedData.openInterest) : '--'}</span>
                 <span>多空比: {advancedData ? advancedData.longShortRatio.toFixed(2) : '--'}</span>
@@ -338,7 +336,7 @@ const App: React.FC = () => {
         </div>
       </div>
 
-      <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="max-w-7xl mx-auto w-full grid grid-cols-1 lg:grid-cols-3 gap-6 flex-1">
         <div className="lg:col-span-1 flex flex-col gap-6">
           <SmartMonitor signals={signals} historySignals={historySignals} />
           <AnalysisGuide />
@@ -346,10 +344,16 @@ const App: React.FC = () => {
         <div className="lg:col-span-2 flex flex-col gap-6">
            <KlineChart data={chartData} interval={chartInterval} onIntervalChange={setChartInterval} signals={signals} />
            <div className="grid grid-cols-1 gap-6">
-            <FlowTable title="合约资金 (Futures)" icon={<BitcoinIcon />} data={futuresData} />
-            <FlowTable title="现货资金 (Spot)" icon={<BitcoinIcon />} data={spotData} />
+            <FlowTable title="合约资金 (Futures - Realtime)" icon={<BitcoinIcon />} data={futuresData} />
+            <FlowTable title="现货资金 (Spot - Realtime)" icon={<BitcoinIcon />} data={spotData} />
            </div>
         </div>
+      </div>
+
+      <div className="max-w-7xl mx-auto w-full mt-8 text-center border-t border-[#2b3139] pt-4">
+        <p className="text-xs text-gray-500 font-mono">
+            Data Source: Binance Official API (Stream & REST) | Status: {isLive ? 'Live Connected' : 'Connecting...'} | Max Spot History: 1000 Days | Max Futures History: 1500 Days
+        </p>
       </div>
     </div>
   );
