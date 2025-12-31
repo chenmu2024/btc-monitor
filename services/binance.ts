@@ -19,10 +19,9 @@ class BinanceService {
     try {
         const res = await fetch(proxyUrl);
         
-        // If 404, it means the backend function is not running (e.g., local dev without wrangler)
+        // If 404, it means the backend function is not running
         if (res.status === 404) {
-            console.warn('Proxy endpoint not found (404). If you are running locally, ensure you use "wrangler pages dev" or have the CORS plugin enabled for direct fallback.');
-            // Fallback: Try direct fetch (works if CORS plugin is active)
+            console.warn('Proxy endpoint 404. Trying direct fetch (CORS dependent).');
             const directRes = await fetch(targetUrl);
             if (!directRes.ok) throw new Error(`Direct fetch failed: ${directRes.status}`);
             return directRes.json();
@@ -34,28 +33,50 @@ class BinanceService {
         return res.json();
     } catch (error) {
         console.error('Data fetch error:', error);
-        return null; // Return null to prevent app crash
+        return null;
     }
+  }
+
+  // --- REST API Fallback for Ticker ---
+  async fetchTicker(symbol: string): Promise<TickerData | null> {
+    const url = `https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol.toUpperCase()}`;
+    const data = await this.fetchViaProxy(url);
+    if (data && data.lastPrice) {
+      return {
+        symbol: data.symbol,
+        price: parseFloat(data.lastPrice),
+        percentChange: parseFloat(data.priceChangePercent)
+      };
+    }
+    return null;
   }
 
   // --- WebSocket Logic ---
   
   connectTicker(symbol: string = 'btcusdt') {
     if (this.wsTicker) return;
-    this.wsTicker = new WebSocket(`wss://stream.binance.com:9443/ws/${symbol}@ticker`);
+    // Changed port from 9443 to 443 (wss://stream.binance.com:443/ws/...) or just standard wss://stream.binance.com/ws/...
+    this.wsTicker = new WebSocket(`wss://stream.binance.com/ws/${symbol}@ticker`);
     this.wsTicker.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      const ticker: TickerData = {
-        symbol: data.s,
-        price: parseFloat(data.c),
-        percentChange: parseFloat(data.P),
-      };
-      this.tickerSubscribers.forEach(cb => cb(ticker));
+      try {
+        const data = JSON.parse(event.data);
+        const ticker: TickerData = {
+          symbol: data.s,
+          price: parseFloat(data.c),
+          percentChange: parseFloat(data.P),
+        };
+        this.tickerSubscribers.forEach(cb => cb(ticker));
+      } catch (e) {
+        console.error("WS Ticker Parse Error", e);
+      }
     };
     this.wsTicker.onclose = () => { 
         this.wsTicker = null;
         setTimeout(() => this.connectTicker(symbol), 5000); 
     };
+    this.wsTicker.onerror = (err) => {
+        console.error("WS Ticker Error", err);
+    }
   }
 
   subscribeTicker(callback: TickerCallback) {
@@ -71,7 +92,7 @@ class BinanceService {
       url += `&endTime=${endTime}`;
     }
     const data = await this.fetchViaProxy(url);
-    return data || [];
+    return Array.isArray(data) ? data : [];
   }
 
   async fetchFuturesKlines(symbol: string, interval: string, limit: number = 1000, endTime?: number): Promise<KlineData[]> {
@@ -80,7 +101,7 @@ class BinanceService {
       url += `&endTime=${endTime}`;
     }
     const data = await this.fetchViaProxy(url);
-    return data || [];
+    return Array.isArray(data) ? data : [];
   }
 
   // --- Advanced Data (OI & LS Ratio) ---
@@ -105,35 +126,51 @@ class BinanceService {
   // --- WebSocket Streaming ---
   
   connectSpotStream(streams: string[]) {
-    if (this.wsSpot) this.wsSpot.close();
+    if (this.wsSpot) {
+      this.wsSpot.close();
+      this.wsSpot = null;
+    }
     const streamString = streams.join('/');
-    this.wsSpot = new WebSocket(`wss://stream.binance.com:9443/stream?streams=${streamString}`);
+    // Use standard 443 port
+    this.wsSpot = new WebSocket(`wss://stream.binance.com/stream?streams=${streamString}`);
     
     this.wsSpot.onmessage = (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.data && msg.data.k) {
-        const k = msg.data.k;
-        const klineArray: KlineData = [
-          k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
-        ];
-        this.notifyKline(msg.data.s, k.i, klineArray, 'SPOT');
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.data && msg.data.k) {
+          const k = msg.data.k;
+          const klineArray: KlineData = [
+            k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
+          ];
+          this.notifyKline(msg.data.s, k.i, klineArray, 'SPOT');
+        }
+      } catch (e) {
+        console.error("WS Spot Parse Error", e);
       }
     };
   }
 
   connectFuturesStream(streams: string[]) {
-    if (this.wsFutures) this.wsFutures.close();
+    if (this.wsFutures) {
+      this.wsFutures.close();
+      this.wsFutures = null;
+    }
     const streamString = streams.join('/');
+    // Use fstream.binance.com (defaults to 443)
     this.wsFutures = new WebSocket(`wss://fstream.binance.com/stream?streams=${streamString}`);
     
     this.wsFutures.onmessage = (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.data && msg.data.k) {
-        const k = msg.data.k;
-        const klineArray: KlineData = [
-          k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
-        ];
-        this.notifyKline(msg.data.s, k.i, klineArray, 'FUTURES');
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.data && msg.data.k) {
+          const k = msg.data.k;
+          const klineArray: KlineData = [
+            k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
+          ];
+          this.notifyKline(msg.data.s, k.i, klineArray, 'FUTURES');
+        }
+      } catch (e) {
+        console.error("WS Futures Parse Error", e);
       }
     };
   }

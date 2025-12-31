@@ -57,14 +57,22 @@ const App: React.FC = () => {
     const klines = klinesMap[interval] || [];
     let inflow = 0;
     let totalVolume = 0;
-    let prevNetInflow = 0; 
+    
+    // Fallback: If no currentPrice is provided, try to use the close price of the most recent kline
+    let effectivePrice = currentPrice;
+    if (!effectivePrice && klines.length > 0) {
+        effectivePrice = parseFloat(klines[klines.length - 1][4]);
+    }
+
     let priceChangePercent = 0;
 
     if (klines.length > 0) {
       let openPrice = 0;
       if (isMultiDay && days) {
         for (let i = 0; i < days && i < klines.length; i++) {
+          // Kline index 10 is Taker buy base asset volume
           inflow += parseFloat(klines[i][10]);
+          // Kline index 7 is Quote asset volume (Total Volume)
           totalVolume += parseFloat(klines[i][7]);
         }
         openPrice = parseFloat(klines[Math.min(days, klines.length) - 1][1]);
@@ -73,12 +81,14 @@ const App: React.FC = () => {
         totalVolume = parseFloat(klines[0][7]);
         openPrice = parseFloat(klines[0][1]);
       }
-      if (openPrice > 0) priceChangePercent = ((currentPrice - openPrice) / openPrice) * 100;
+      if (openPrice > 0 && effectivePrice > 0) {
+          priceChangePercent = ((effectivePrice - openPrice) / openPrice) * 100;
+      }
     }
 
     const outflow = totalVolume - inflow;
     const netInflow = inflow - outflow;
-    const marketCapRatio = currentPrice * BTC_CIRCULATING_SUPPLY > 0 ? netInflow / (currentPrice * BTC_CIRCULATING_SUPPLY) : 0;
+    const marketCapRatio = (effectivePrice * BTC_CIRCULATING_SUPPLY) > 0 ? netInflow / (effectivePrice * BTC_CIRCULATING_SUPPLY) : 0;
 
     return {
       timeLabel: label,
@@ -95,29 +105,46 @@ const App: React.FC = () => {
   };
 
   const updateTableData = () => {
-    if (!ticker) return;
-    const sRows = ROW_CONFIGS.map(cfg => processRowData(cfg, spotKlinesRef.current, ticker.price));
-    const fRows = ROW_CONFIGS.map(cfg => processRowData(cfg, futuresKlinesRef.current, ticker.price));
+    // We allow update even if ticker is null, as long as we have klines (we can use kline close price)
+    const currentPrice = ticker ? ticker.price : 0;
+    
+    const sRows = ROW_CONFIGS.map(cfg => processRowData(cfg, spotKlinesRef.current, currentPrice));
+    const fRows = ROW_CONFIGS.map(cfg => processRowData(cfg, futuresKlinesRef.current, currentPrice));
+    
     setSpotData(sRows);
     setFuturesData(fRows);
-    setSignals(analyzeMarket(sRows, fRows, ticker, advancedData));
+    if (ticker) {
+        setSignals(analyzeMarket(sRows, fRows, ticker, advancedData));
+    }
   };
 
   useEffect(() => {
     chartIntervalRef.current = chartInterval;
     const fetchChartHistory = async () => {
       const data = await binanceService.fetchSpotKlines('btcusdt', chartInterval, 500);
-      setChartData(data);
-      spotKlinesRef.current[chartInterval] = [...data].reverse();
+      if (data && data.length > 0) {
+        setChartData(data);
+        spotKlinesRef.current[chartInterval] = [...data].reverse();
+      }
     };
     fetchChartHistory();
   }, [chartInterval]);
 
   useEffect(() => {
+    // 1. Start WebSocket for real-time updates
     binanceService.connectTicker();
     const subTicker = binanceService.subscribeTicker(setTicker);
 
+    // 2. Initial Data Fetch
     const fetchData = async () => {
+      
+      // A. Fetch Ticker via REST immediately (Fallback for WS issues)
+      const initialTicker = await binanceService.fetchTicker('btcusdt');
+      if (initialTicker) {
+          setTicker(initialTicker);
+      }
+
+      // B. Fetch Historical Klines
       const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
       const fetchAll = async (isFutures: boolean) => {
         const targetRef = isFutures ? futuresKlinesRef : spotKlinesRef;
@@ -125,12 +152,16 @@ const App: React.FC = () => {
         await Promise.all(intervals.map(async (int) => {
           const limit = int === '1d' ? 100 : 2; 
           const data = await fetchFn('btcusdt', int, limit);
-          targetRef.current[int] = data.reverse(); 
+          if (Array.isArray(data)) {
+            targetRef.current[int] = data.reverse(); 
+          }
         }));
       };
 
       try {
         await Promise.all([fetchAll(false), fetchAll(true)]);
+      } catch (e) {
+          console.error("Initial fetch failed", e);
       } finally {
         setIsLoading(false);
       }
@@ -140,12 +171,15 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (ticker && !isLoading) updateTableData();
+    // Update table whenever ticker changes OR loading finishes (with initial data)
+    if (!isLoading) updateTableData();
   }, [ticker, isLoading, advancedData]);
 
   useEffect(() => {
     if (isLoading) return;
     const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
+    
+    // Connect streams using standard ports
     binanceService.connectSpotStream(intervals.map(i => `btcusdt@kline_${i}`));
     binanceService.connectFuturesStream(intervals.map(i => `btcusdt@kline_${i}`));
     
@@ -153,12 +187,19 @@ const App: React.FC = () => {
        const targetRef = type === 'FUTURES' ? futuresKlinesRef : spotKlinesRef;
        if (targetRef.current[interval]) {
          const list = targetRef.current[interval];
-         if (list[0][0] === data[0]) list[0] = data;
-         else { list.unshift(data); list.pop(); }
+         // Safe update: check if exists
+         if (list && list.length > 0) {
+             if (list[0][0] === data[0]) list[0] = data;
+             else { list.unshift(data); list.pop(); }
+         } else {
+             targetRef.current[interval] = [data];
+         }
        }
+       
        if (type === 'SPOT' && interval === chartIntervalRef.current) {
          setChartData(prev => {
             const next = [...prev];
+            if (next.length === 0) return [data];
             const lastIdx = next.length - 1;
             if (next[lastIdx][0] === data[0]) next[lastIdx] = data;
             else if (data[0] > next[lastIdx][0]) next.push(data);
@@ -187,7 +228,7 @@ const App: React.FC = () => {
           </div>
           <div className="text-right">
             <div className={`text-2xl font-mono font-bold ${getValueColor(ticker?.percentChange || 0)}`}>
-              {ticker ? `$${ticker.price.toLocaleString()}` : '...'}
+              {ticker ? `$${ticker.price.toLocaleString()}` : 'Loading...'}
             </div>
             <div className={`text-sm font-medium ${getValueColor(ticker?.percentChange || 0)}`}>
               {ticker ? `${ticker.percentChange > 0 ? '+' : ''}${ticker.percentChange.toFixed(2)}%` : '--'}
