@@ -92,13 +92,21 @@ export const analyzeMarket = (
       const priceChange3h = (priceEnd - priceStart) / priceStart;
 
       // 2.1 Sustained Accumulation (Strongest Signal)
-      if (isConsistentlyBuying && totalFlow3h > 50000000) {
+      // Logic: Consistent buying over 3 hours with significant volume
+      if (totalFlow3h > 50000000) { // > 50M Total accumulation
           let score = 3;
-          let msg = `过去3小时现货资金连续净流入，累计 ${formatLargeNumber(totalFlow3h)}。`;
+          let msg = `过去3小时现货资金累计净流入 ${formatLargeNumber(totalFlow3h)}。`;
+          let title = "资金持续蓄力 (3H)";
+
+          if (isConsistentlyBuying) {
+             msg += " 呈现连续买入态势。";
+             score += 1;
+          }
           
           if (priceChange3h < 0.005 && priceChange3h > -0.005) {
               score = 5;
-              msg += ' 期间价格横盘震荡，主力"压盘吸筹"迹象明显！';
+              title = "主力隐蔽吸筹 (3H)";
+              msg += ' 期间价格横盘震荡(<0.5%)，典型的"压盘吸筹"行为！';
           } else if (priceChange3h > 0.01) {
               score = 4;
               msg += ' 配合价格稳步推升，趋势健康。';
@@ -108,36 +116,43 @@ export const analyzeMarket = (
               id: generateId('FLOW', 'ACCUMULATION'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
-              title: '资金持续蓄力 (3H)',
+              title: title,
               message: msg,
               type: 'SPOT',
               severity: SignalSeverity.BULLISH,
               score,
-              tags: ['持续流入', '现货'],
+              tags: ['持续流入', '趋势'],
               price: currentPrice
           });
       }
 
       // 2.2 Sustained Distribution
-      if (isConsistentlySelling && totalFlow3h < -50000000) {
+      if (totalFlow3h < -50000000) {
           let score = 3;
-          let msg = `过去3小时现货资金连续净流出，累计 ${formatLargeNumber(Math.abs(totalFlow3h))}。`;
+          let msg = `过去3小时现货资金累计净流出 ${formatLargeNumber(Math.abs(totalFlow3h))}。`;
+          let title = "资金持续流出 (3H)";
+
+          if (isConsistentlySelling) {
+              msg += " 呈现连续抛售态势。";
+              score += 1;
+          }
           
           if (priceChange3h > -0.005 && priceChange3h < 0.005) {
-               score = 4; // Price held up but money left -> Someone supports but smart money leaves
-               msg += ' 价格未跌但资金在跑，警惕主力"高位派发"。';
+               score = 4; // Price held up but money left
+               title = "主力高位派发 (3H)";
+               msg += ' 价格未跌但大资金在撤退，警惕"诱多"风险。';
           }
 
           signals.push({
               id: generateId('FLOW', 'DISTRIBUTION'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
-              title: '资金持续流出 (3H)',
+              title: title,
               message: msg,
               type: 'SPOT',
               severity: SignalSeverity.BEARISH,
               score,
-              tags: ['持续流出', '现货'],
+              tags: ['持续流出', '趋势'],
               price: currentPrice
           });
       }
@@ -186,15 +201,15 @@ export const analyzeMarket = (
       // Divergence (Conflict)
       else if (spotFlow > THRESHOLD && futuresFlow < -THRESHOLD) {
            signals.push({
-              id: generateId('RES', 'DIV'),
+              id: generateId('RES', 'DIV_BULL'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
-              title: '期现背离 (现货买/合约卖)',
-              message: `现货大举买入，但合约在做空。通常现货主导长期走势，短期可能出现轧空(Short Squeeze)。`,
+              title: '潜在轧空信号 (背离)',
+              message: `现货在买入(${formatLargeNumber(spotFlow)})，但合约在做空。如果是主力吸筹导致价格上涨，空头将被迫平仓助涨。`,
               type: 'TECHNICAL',
               severity: SignalSeverity.BULLISH,
-              score: 3,
-              tags: ['背离', '潜在轧空'],
+              score: 4,
+              tags: ['背离', '轧空'],
               price: currentPrice
           });
       }
@@ -207,32 +222,47 @@ export const analyzeMarket = (
       const longLiqVol = recentLiqs.filter(l => l.side === 'SELL').reduce((acc, l) => acc + (l.qty * l.price), 0);
       const shortLiqVol = recentLiqs.filter(l => l.side === 'BUY').reduce((acc, l) => acc + (l.qty * l.price), 0);
 
-      if (longLiqVol > 2000000) {
+      // Thresholds for liquidations
+      if (longLiqVol > 3000000) {
           let score = 4;
           // Context: If liquidated at bottom (Oversold), it's a buy signal
-          if (rsi < 35) score = 5;
-
-          signals.push({
-             id: generateId('LIQ', 'LONG'),
-             timestamp: currentTimeStr,
-             unixtime: nowUnix,
-             title: '多头大额爆仓 (清洗)',
-             message: `1分钟内爆仓 $${formatLargeNumber(longLiqVol)}。${score === 5 ? '配合RSI超卖，往往是阶段性底部。' : '多头踩踏。'}`,
-             type: 'LIQUIDATION',
-             severity: SignalSeverity.BULLISH, 
-             score,
-             tags: ['爆仓', '反转'],
-             price: currentPrice
-          });
+          if (rsi < 35) {
+              score = 5;
+              signals.push({
+                id: generateId('LIQ', 'LONG_BOTTOM'),
+                timestamp: currentTimeStr,
+                unixtime: nowUnix,
+                title: '多头大额爆仓 (阶段见底)',
+                message: `1分钟内爆仓 $${formatLargeNumber(longLiqVol)}。配合RSI超卖(${rsi.toFixed(1)})，杠杆清洗完毕，反转概率大。`,
+                type: 'LIQUIDATION',
+                severity: SignalSeverity.BULLISH, 
+                score,
+                tags: ['爆仓', '反转'],
+                price: currentPrice
+             });
+          } else {
+              signals.push({
+                id: generateId('LIQ', 'LONG'),
+                timestamp: currentTimeStr,
+                unixtime: nowUnix,
+                title: '多头大额爆仓',
+                message: `1分钟内多头爆仓 $${formatLargeNumber(longLiqVol)}，市场短时抛压剧增。`,
+                type: 'LIQUIDATION',
+                severity: SignalSeverity.NEUTRAL, 
+                score: 3,
+                tags: ['爆仓'],
+                price: currentPrice
+             });
+          }
       }
 
-      if (shortLiqVol > 2000000) {
+      if (shortLiqVol > 3000000) {
           signals.push({
              id: generateId('LIQ', 'SHORT'),
              timestamp: currentTimeStr,
              unixtime: nowUnix,
-             title: '空头大额爆仓 (燃料)',
-             message: `1分钟内爆仓 $${formatLargeNumber(shortLiqVol)}。空头不死，涨势不止(Fuel for pump)。`,
+             title: '空头大额爆仓 (上涨燃料)',
+             message: `1分钟内空头爆仓 $${formatLargeNumber(shortLiqVol)}。空头被迫买入平仓，将加速价格上涨。`,
              type: 'LIQUIDATION',
              severity: SignalSeverity.BULLISH,
              score: 4,
@@ -242,15 +272,18 @@ export const analyzeMarket = (
       }
   }
 
-  // --- 5. Depth Walls (Standard) ---
+  // --- 5. Depth Walls (Smart Money Limit Orders) ---
   if (orderBook) {
     const { bids, asks } = orderBook;
     const avgBidVol = bids.reduce((acc, curr) => acc + curr.qty, 0) / bids.length;
-    const buyWall = bids.find(b => b.qty > avgBidVol * 5); // Stricter: 5x average
     
+    // Find a bid wall that is 5x average size
+    const buyWall = bids.find(b => b.qty > avgBidVol * 5); 
+    
+    // Must be close to current price (within 1.5%) to be relevant
     if (buyWall && (currentPrice - buyWall.price) / currentPrice < 0.015) {
         const wallVal = buyWall.qty * buyWall.price;
-        if (wallVal > 8000000) { // Stricter: 8M USD
+        if (wallVal > 10000000) { // > 10M USD Wall
              signals.push({
                 id: generateId('DEPTH', 'BUY'),
                 timestamp: currentTimeStr,
@@ -267,6 +300,6 @@ export const analyzeMarket = (
     }
   }
 
-  // Sort by score
+  // Sort by score descending (High impact first)
   return signals.sort((a, b) => b.score - a.score);
 };
