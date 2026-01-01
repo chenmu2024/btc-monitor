@@ -2,12 +2,12 @@
 import { FlowDataRow, AnalysisSignal, SignalSeverity, TickerData, AdvancedMarketData, OrderBookData, KlineData, LiquidationEvent } from '../types';
 import { formatLargeNumber } from '../utils';
 
-// Helper: Calculate RSI
+// --- Helper Functions ---
+
 const calculateRSI = (closes: number[], period: number = 14): number => {
   if (closes.length < period + 1) return 50;
   let gains = 0;
   let losses = 0;
-
   for (let i = closes.length - period; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
     if (diff >= 0) gains += diff;
@@ -20,7 +20,6 @@ const calculateRSI = (closes: number[], period: number = 14): number => {
   return 100 - (100 / (1 + rs));
 };
 
-// Helper: Calculate VWAP
 export const calculateVWAP = (klines: KlineData[]): number => {
     if (!klines || klines.length === 0) return 0;
     let cumVol = 0;
@@ -37,18 +36,31 @@ export const calculateVWAP = (klines: KlineData[]): number => {
     return cumVol > 0 ? cumVolPrice / cumVol : 0;
 }
 
-// Helper: Calculate Net Flow for a single candle
 const getKlineFlow = (k: KlineData): number => {
-    const volume = parseFloat(k[7]); // Quote Volume (USDT)
+    const volume = parseFloat(k[7]); // Quote Volume
     const buyVolume = parseFloat(k[10]); // Taker Buy Quote Volume
     return buyVolume - (volume - buyVolume); // Net Inflow
+}
+
+// Calculate Standard Deviation for Volatility
+const calculateStdDev = (values: number[]): number => {
+    const mean = values.reduce((a, b) => a + b, 0) / values.length;
+    const variance = values.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / values.length;
+    return Math.sqrt(variance);
+};
+
+// Calculate Average Trade Size (Whale metric)
+const getAvgTradeSize = (k: KlineData): number => {
+    const quoteVol = parseFloat(k[7]);
+    const numTrades = k[8];
+    return numTrades > 0 ? quoteVol / numTrades : 0;
 }
 
 const generateId = (prefix: string, label: string) => `${prefix}-${label}-${new Date().getMinutes()}`;
 
 /**
- * Smart Money Analysis Engine
- * Focus: Capital Accumulation, Trend Consistency, and Spot-Futures Resonance
+ * Smart Money Analysis Engine V3 (Ultimate)
+ * Upgrades: Whale Analysis, MTF Confluence, Support Defense
  */
 export const analyzeMarket = (
   spotData: FlowDataRow[],
@@ -56,7 +68,8 @@ export const analyzeMarket = (
   ticker: TickerData | null,
   advancedData: AdvancedMarketData | null,
   orderBook: OrderBookData | null,
-  recentKlines: Record<string, KlineData[]>,
+  recentFuturesKlines: Record<string, KlineData[]>,
+  recentSpotKlines: Record<string, KlineData[]>, // Needed for Whale Analysis
   recentLiquidations: LiquidationEvent[]
 ): AnalysisSignal[] => {
   const signals: AnalysisSignal[] = [];
@@ -66,203 +79,282 @@ export const analyzeMarket = (
   const currentTimeStr = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   const nowUnix = Math.floor(Date.now() / 1000);
   const currentPrice = ticker.price;
+  const klines1h = recentFuturesKlines['1h'] || []; // Use Futures for Technicals
+  const spot1h = recentSpotKlines['1h'] || [];      // Use Spot for Volume/Whale Analysis
 
-  // --- 1. Prepare Technical Indicators ---
-  const klines1h = recentKlines['1h'] || [];
+  // Data Pre-processing
   let rsi = 50;
-  let vwap = 0;
   if (klines1h.length > 20) {
       const closes = klines1h.map(k => parseFloat(k[4]));
       rsi = calculateRSI(closes);
-      vwap = calculateVWAP(klines1h);
   }
 
-  // --- 2. Capital Trend Analysis (Accumulation/Distribution) ---
-  // We look back 3 hours to see the "Trend" of money flow
-  if (klines1h.length >= 3) {
-      const last3 = klines1h.slice(-3);
-      const flows = last3.map(getKlineFlow);
-      const totalFlow3h = flows.reduce((a, b) => a + b, 0);
+  // =========================================================
+  // 1. WHALE ACTIVITY ANALYSIS (鲸鱼行为)
+  // Logic: Sudden spike in Average Trade Size (TotalVol / Count)
+  // =========================================================
+  if (spot1h.length >= 24) {
+      const currentSpotK = spot1h[spot1h.length - 1];
+      const currentAvgTradeSize = getAvgTradeSize(currentSpotK);
       
-      const isConsistentlyBuying = flows.every(f => f > 0);
-      const isConsistentlySelling = flows.every(f => f < 0);
+      // Calculate SMA of Avg Trade Size for last 24 hours
+      const last24 = spot1h.slice(-25, -1);
+      const avgTradeSizeSMA = last24.reduce((acc, k) => acc + getAvgTradeSize(k), 0) / last24.length;
       
-      const priceStart = parseFloat(last3[0][1]); // Open of 3 hours ago
-      const priceEnd = currentPrice;
-      const priceChange3h = (priceEnd - priceStart) / priceStart;
+      // Whale Signal: Current Avg Size > 2x Normal
+      if (currentAvgTradeSize > avgTradeSizeSMA * 2) {
+           const flow = getKlineFlow(currentSpotK);
+           const isBuying = flow > 0;
+           
+           // Context: Is price dropping while Whales are buying big chunks? (Iceberg)
+           const open = parseFloat(currentSpotK[1]);
+           const close = parseFloat(currentSpotK[4]);
+           const isRedCandle = close < open;
 
-      // 2.1 Sustained Accumulation (Strongest Signal)
-      // Logic: Consistent buying over 3 hours with significant volume
-      if (totalFlow3h > 50000000) { // > 50M Total accumulation
-          let score = 3;
-          let msg = `过去3小时现货资金累计净流入 ${formatLargeNumber(totalFlow3h)}。`;
-          let title = "资金持续蓄力 (3H)";
+           if (isBuying && isRedCandle) {
+                signals.push({
+                  id: generateId('WHALE', 'ACCUM'),
+                  timestamp: currentTimeStr,
+                  unixtime: nowUnix,
+                  title: '巨鲸隐蔽吸筹 (Whale Accumulation)',
+                  message: `现货平均单笔成交额激增至平时 ${(currentAvgTradeSize/avgTradeSizeSMA).toFixed(1)} 倍，且价格下跌。典型的大户挂单吸筹(Iceberg)。`,
+                  type: 'SPOT',
+                  severity: SignalSeverity.BULLISH,
+                  score: 5,
+                  tags: ['巨鲸', '吸筹'],
+                  price: currentPrice
+               });
+           } else if (isBuying) {
+               signals.push({
+                  id: generateId('WHALE', 'BUY'),
+                  timestamp: currentTimeStr,
+                  unixtime: nowUnix,
+                  title: '大户扫货 (Aggressive Buying)',
+                  message: `现货出现大额买单，平均单笔成交额激增。主力正在抢筹。`,
+                  type: 'SPOT',
+                  severity: SignalSeverity.BULLISH,
+                  score: 4,
+                  tags: ['大户', '扫货'],
+                  price: currentPrice
+               });
+           }
+      }
+  }
 
-          if (isConsistentlyBuying) {
-             msg += " 呈现连续买入态势。";
-             score += 1;
-          }
-          
-          if (priceChange3h < 0.005 && priceChange3h > -0.005) {
-              score = 5;
-              title = "主力隐蔽吸筹 (3H)";
-              msg += ' 期间价格横盘震荡(<0.5%)，典型的"压盘吸筹"行为！';
-          } else if (priceChange3h > 0.01) {
-              score = 4;
-              msg += ' 配合价格稳步推升，趋势健康。';
-          }
-
-          signals.push({
-              id: generateId('FLOW', 'ACCUMULATION'),
+  // =========================================================
+  // 2. MTF CONFLUENCE (多周期共振)
+  // Logic: 4H Trend is UP + 1H Entry is UP
+  // =========================================================
+  const futures4hData = futuresData.find(r => r.interval === '4h');
+  const futures1hData = futuresData.find(r => r.interval === '1h');
+  
+  if (futures4hData && futures1hData) {
+      // Trend Following Long
+      if (futures4hData.netInflow > 30000000 && futures1hData.netInflow > 10000000 && rsi < 70) {
+           signals.push({
+              id: generateId('MTF', 'LONG'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
-              title: title,
-              message: msg,
+              title: '多周期共振 (顺势)',
+              message: `4小时资金流向(${formatLargeNumber(futures4hData.netInflow)})与1小时同步看涨。大趋势向上，小周期入场。`,
+              type: 'TECHNICAL',
+              severity: SignalSeverity.BULLISH,
+              score: 5,
+              tags: ['共振', '顺势'],
+              price: currentPrice
+           });
+      }
+      // Trend Following Short
+      else if (futures4hData.netInflow < -30000000 && futures1hData.netInflow < -10000000 && rsi > 30) {
+          signals.push({
+              id: generateId('MTF', 'SHORT'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '多周期共振 (顺势下跌)',
+              message: `4小时与1小时资金同步大幅流出。空头趋势确立。`,
+              type: 'TECHNICAL',
+              severity: SignalSeverity.BEARISH,
+              score: 5,
+              tags: ['共振', '顺势'],
+              price: currentPrice
+           });
+      }
+  }
+
+  // =========================================================
+  // 3. SUPPORT DEFENSE (关键位护盘)
+  // Logic: Price near 24H Low + Net Inflow Spike
+  // =========================================================
+  if (klines1h.length > 24) {
+      const last24h = klines1h.slice(-24);
+      const lowestLow = Math.min(...last24h.map(k => parseFloat(k[3])));
+      
+      // Price is within 0.8% of 24h Low
+      if ((currentPrice - lowestLow) / lowestLow < 0.008 && currentPrice >= lowestLow) {
+           const currentFlow = getKlineFlow(klines1h[klines1h.length - 1]);
+           if (currentFlow > 15000000) {
+               signals.push({
+                  id: generateId('SUP', 'DEFENSE'),
+                  timestamp: currentTimeStr,
+                  unixtime: nowUnix,
+                  title: '关键位强力护盘',
+                  message: `价格触及24小时低点($${lowestLow.toFixed(0)})附近，出现 ${formatLargeNumber(currentFlow)} 资金承接。多头正在防守。`,
+                  type: 'TECHNICAL',
+                  severity: SignalSeverity.BULLISH,
+                  score: 5,
+                  tags: ['护盘', '支撑'],
+                  price: currentPrice
+               });
+           }
+      }
+  }
+
+  // =========================================================
+  // 4. DIVERGENCE ANALYSIS (量价背离)
+  // =========================================================
+  if (klines1h.length >= 10) {
+      const recent5 = klines1h.slice(-5);
+      const prev5 = klines1h.slice(-10, -5);
+      const recentPriceLow = Math.min(...recent5.map(k => parseFloat(k[3])));
+      const prevPriceLow = Math.min(...prev5.map(k => parseFloat(k[3])));
+      const recentPriceHigh = Math.max(...recent5.map(k => parseFloat(k[2])));
+      const prevPriceHigh = Math.max(...prev5.map(k => parseFloat(k[2])));
+      const recentNetFlow = recent5.reduce((acc, k) => acc + getKlineFlow(k), 0);
+      const prevNetFlow = prev5.reduce((acc, k) => acc + getKlineFlow(k), 0);
+
+      if (recentPriceLow < prevPriceLow * 0.998 && recentNetFlow > 0 && recentNetFlow > prevNetFlow + 10000000) {
+          signals.push({
+              id: generateId('DIV', 'BULL'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '量价底背离 (Bullish Divergence)',
+              message: `价格创近10小时新低，但最近5小时资金净流入 ${formatLargeNumber(recentNetFlow)}。主力在“越跌越买”。`,
+              type: 'TECHNICAL',
+              severity: SignalSeverity.BULLISH,
+              score: 5,
+              tags: ['背离', '反转'],
+              price: currentPrice
+          });
+      }
+      if (recentPriceHigh > prevPriceHigh * 1.002 && recentNetFlow < 0) {
+          signals.push({
+              id: generateId('DIV', 'BEAR'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '量价顶背离 (Bearish Divergence)',
+              message: `价格创近10小时新高，但最近5小时资金净流出 ${formatLargeNumber(Math.abs(recentNetFlow))}。主力出货。`,
+              type: 'TECHNICAL',
+              severity: SignalSeverity.BEARISH,
+              score: 5,
+              tags: ['背离', '诱多'],
+              price: currentPrice
+          });
+      }
+  }
+
+  // =========================================================
+  // 5. FLOW ACCELERATION & SQUEEZE
+  // =========================================================
+  if (klines1h.length >= 2) {
+      const currentK = klines1h[klines1h.length - 1];
+      const prevK = klines1h[klines1h.length - 2];
+      const currentFlow = getKlineFlow(currentK);
+      const prevFlow = getKlineFlow(prevK);
+      if (currentFlow > 10000000 && prevFlow > 0 && currentFlow > prevFlow * 2.5) {
+          signals.push({
+              id: generateId('ACC', 'UP'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '资金加速进场 (Ignition)',
+              message: `本小时净流入 $${formatLargeNumber(currentFlow)}，是上小时的 ${Math.floor(currentFlow/prevFlow)} 倍！`,
               type: 'SPOT',
               severity: SignalSeverity.BULLISH,
-              score,
-              tags: ['持续流入', '趋势'],
-              price: currentPrice
-          });
-      }
-
-      // 2.2 Sustained Distribution
-      if (totalFlow3h < -50000000) {
-          let score = 3;
-          let msg = `过去3小时现货资金累计净流出 ${formatLargeNumber(Math.abs(totalFlow3h))}。`;
-          let title = "资金持续流出 (3H)";
-
-          if (isConsistentlySelling) {
-              msg += " 呈现连续抛售态势。";
-              score += 1;
-          }
-          
-          if (priceChange3h > -0.005 && priceChange3h < 0.005) {
-               score = 4; // Price held up but money left
-               title = "主力高位派发 (3H)";
-               msg += ' 价格未跌但大资金在撤退，警惕"诱多"风险。';
-          }
-
-          signals.push({
-              id: generateId('FLOW', 'DISTRIBUTION'),
-              timestamp: currentTimeStr,
-              unixtime: nowUnix,
-              title: title,
-              message: msg,
-              type: 'SPOT',
-              severity: SignalSeverity.BEARISH,
-              score,
-              tags: ['持续流出', '趋势'],
+              score: 4,
+              tags: ['加速', '爆发'],
               price: currentPrice
           });
       }
   }
 
-  // --- 3. Spot-Futures Resonance (Agreement) ---
-  const spot1h = spotData.find(r => r.timeLabel === '1小时');
-  const futures1h = futuresData.find(r => r.timeLabel === '1小时');
+  // Volatility Squeeze
+  if (klines1h.length >= 20) {
+      const closes = klines1h.slice(-20).map(k => parseFloat(k[4]));
+      const stdDev = calculateStdDev(closes);
+      const mean = closes.reduce((a, b) => a + b, 0) / closes.length;
+      const volatility = stdDev / mean;
+      const last3Flow = klines1h.slice(-3).reduce((acc, k) => acc + getKlineFlow(k), 0);
 
-  if (spot1h && futures1h) {
-      const spotFlow = spot1h.netInflow;
-      const futuresFlow = futures1h.netInflow;
-      
-      const THRESHOLD = 20000000; // 20M
+      if (volatility < 0.004 && last3Flow > 30000000) {
+           signals.push({
+              id: generateId('SQZ', 'BULL'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '变盘前兆：极度缩量+吸筹',
+              message: `波动率极低(${(volatility*100).toFixed(2)}%)，且过去3小时资金净买入 ${formatLargeNumber(last3Flow)}。`,
+              type: 'TECHNICAL',
+              severity: SignalSeverity.BULLISH,
+              score: 5,
+              tags: ['变盘', '蓄力'],
+              price: currentPrice
+           });
+      }
+  }
 
-      // Bullish Resonance
+  // =========================================================
+  // 6. SPOT & FUTURES RESONANCE & LIQUIDATIONS (Standard)
+  // =========================================================
+  const spot1hData = spotData.find(r => r.timeLabel === '1小时');
+  if (spot1hData && futures1hData) {
+      const spotFlow = spot1hData.netInflow;
+      const futuresFlow = futures1hData.netInflow;
+      const THRESHOLD = 20000000; 
+
       if (spotFlow > THRESHOLD && futuresFlow > THRESHOLD) {
           signals.push({
               id: generateId('RES', 'BULL'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
               title: '期现双重共振 (看涨)',
-              message: `现货流入 ${formatLargeNumber(spotFlow)} + 合约流入 ${formatLargeNumber(futuresFlow)}。真金白银与杠杆资金合力做多。`,
+              message: `现货流入 ${formatLargeNumber(spotFlow)} + 合约流入 ${formatLargeNumber(futuresFlow)}。合力做多。`,
               type: 'TECHNICAL',
               severity: SignalSeverity.BULLISH,
-              score: 5, // Top Tier Signal
-              tags: ['共振', '大趋势'],
-              price: currentPrice
-          });
-      }
-      // Bearish Resonance
-      else if (spotFlow < -THRESHOLD && futuresFlow < -THRESHOLD) {
-          signals.push({
-              id: generateId('RES', 'BEAR'),
-              timestamp: currentTimeStr,
-              unixtime: nowUnix,
-              title: '期现双重共振 (看跌)',
-              message: `现货流出 ${formatLargeNumber(Math.abs(spotFlow))} + 合约流出 ${formatLargeNumber(Math.abs(futuresFlow))}。市场合力砸盘。`,
-              type: 'TECHNICAL',
-              severity: SignalSeverity.BEARISH,
               score: 5,
               tags: ['共振', '大趋势'],
               price: currentPrice
           });
       }
-      // Divergence (Conflict)
-      else if (spotFlow > THRESHOLD && futuresFlow < -THRESHOLD) {
-           signals.push({
-              id: generateId('RES', 'DIV_BULL'),
-              timestamp: currentTimeStr,
-              unixtime: nowUnix,
-              title: '潜在轧空信号 (背离)',
-              message: `现货在买入(${formatLargeNumber(spotFlow)})，但合约在做空。如果是主力吸筹导致价格上涨，空头将被迫平仓助涨。`,
-              type: 'TECHNICAL',
-              severity: SignalSeverity.BULLISH,
-              score: 4,
-              tags: ['背离', '轧空'],
-              price: currentPrice
-          });
-      }
   }
 
-  // --- 4. Liquidation Capituations ---
+  // Liquidation Analysis
   if (recentLiquidations.length > 0) {
       const oneMinAgo = Date.now() - 60000;
       const recentLiqs = recentLiquidations.filter(l => l.time > oneMinAgo);
       const longLiqVol = recentLiqs.filter(l => l.side === 'SELL').reduce((acc, l) => acc + (l.qty * l.price), 0);
       const shortLiqVol = recentLiqs.filter(l => l.side === 'BUY').reduce((acc, l) => acc + (l.qty * l.price), 0);
 
-      // Thresholds for liquidations
       if (longLiqVol > 3000000) {
           let score = 4;
-          // Context: If liquidated at bottom (Oversold), it's a buy signal
-          if (rsi < 35) {
-              score = 5;
-              signals.push({
-                id: generateId('LIQ', 'LONG_BOTTOM'),
-                timestamp: currentTimeStr,
-                unixtime: nowUnix,
-                title: '多头大额爆仓 (阶段见底)',
-                message: `1分钟内爆仓 $${formatLargeNumber(longLiqVol)}。配合RSI超卖(${rsi.toFixed(1)})，杠杆清洗完毕，反转概率大。`,
-                type: 'LIQUIDATION',
-                severity: SignalSeverity.BULLISH, 
-                score,
-                tags: ['爆仓', '反转'],
-                price: currentPrice
-             });
-          } else {
-              signals.push({
-                id: generateId('LIQ', 'LONG'),
-                timestamp: currentTimeStr,
-                unixtime: nowUnix,
-                title: '多头大额爆仓',
-                message: `1分钟内多头爆仓 $${formatLargeNumber(longLiqVol)}，市场短时抛压剧增。`,
-                type: 'LIQUIDATION',
-                severity: SignalSeverity.NEUTRAL, 
-                score: 3,
-                tags: ['爆仓'],
-                price: currentPrice
-             });
-          }
+          if (rsi < 35) score = 5;
+          signals.push({
+            id: generateId('LIQ', 'LONG_BOTTOM'),
+            timestamp: currentTimeStr,
+            unixtime: nowUnix,
+            title: score === 5 ? '多头大额爆仓 (阶段见底)' : '多头连环爆仓',
+            message: `1分钟内爆仓 $${formatLargeNumber(longLiqVol)}。${score === 5 ? '配合RSI超卖，反转概率大。' : '抛压沉重。'}`,
+            type: 'LIQUIDATION',
+            severity: score === 5 ? SignalSeverity.BULLISH : SignalSeverity.NEUTRAL, 
+            score,
+            tags: ['爆仓'],
+            price: currentPrice
+         });
       }
-
       if (shortLiqVol > 3000000) {
           signals.push({
              id: generateId('LIQ', 'SHORT'),
              timestamp: currentTimeStr,
              unixtime: nowUnix,
              title: '空头大额爆仓 (上涨燃料)',
-             message: `1分钟内空头爆仓 $${formatLargeNumber(shortLiqVol)}。空头被迫买入平仓，将加速价格上涨。`,
+             message: `1分钟内空头爆仓 $${formatLargeNumber(shortLiqVol)}。`,
              type: 'LIQUIDATION',
              severity: SignalSeverity.BULLISH,
              score: 4,
@@ -272,18 +364,14 @@ export const analyzeMarket = (
       }
   }
 
-  // --- 5. Depth Walls (Smart Money Limit Orders) ---
+  // Order Book Walls
   if (orderBook) {
-    const { bids, asks } = orderBook;
+    const { bids } = orderBook;
     const avgBidVol = bids.reduce((acc, curr) => acc + curr.qty, 0) / bids.length;
-    
-    // Find a bid wall that is 5x average size
     const buyWall = bids.find(b => b.qty > avgBidVol * 5); 
-    
-    // Must be close to current price (within 1.5%) to be relevant
     if (buyWall && (currentPrice - buyWall.price) / currentPrice < 0.015) {
         const wallVal = buyWall.qty * buyWall.price;
-        if (wallVal > 10000000) { // > 10M USD Wall
+        if (wallVal > 10000000) {
              signals.push({
                 id: generateId('DEPTH', 'BUY'),
                 timestamp: currentTimeStr,
@@ -300,6 +388,5 @@ export const analyzeMarket = (
     }
   }
 
-  // Sort by score descending (High impact first)
   return signals.sort((a, b) => b.score - a.score);
 };

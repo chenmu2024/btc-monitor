@@ -168,6 +168,7 @@ const App: React.FC = () => {
             advancedData, 
             orderBook,
             futuresKlinesRef.current,
+            spotKlinesRef.current,
             liquidationsRef.current
         );
         
