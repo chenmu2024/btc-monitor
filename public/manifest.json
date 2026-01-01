@@ -1,0 +1,28 @@
+
+{
+  "name": "BTC 资金监控",
+  "short_name": "BTC Monitor",
+  "description": "Real-time Bitcoin Capital Flow Monitor",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0e11",
+  "theme_color": "#0b0e11",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "https://s2.coinmarketcap.com/static/img/coins/64x64/1.png",
+      "sizes": "64x64",
+      "type": "image/png"
+    },
+    {
+      "src": "https://s2.coinmarketcap.com/static/img/coins/200x200/1.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "https://s2.coinmarketcap.com/static/img/coins/200x200/1.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

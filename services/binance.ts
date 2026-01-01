@@ -15,47 +15,44 @@ class BinanceService {
   private klineSubscribers: KlineCallback[] = [];
   private liquidationSubscribers: LiquidationCallback[] = [];
 
+  // Polling State
+  private isPollingMode = false;
+  private pollingInterval: any = null;
+  private lastTickerPrice = 0;
+
   // --- Proxy Helper ---
   private async fetchViaProxy(targetUrl: string): Promise<any> {
-    // 策略 1: 优先使用 Cloudflare Pages Functions (本地代理)
-    // 我们直接使用相对路径 /api/proxy，这样无论域名是什么，都会请求到同源的后端
     try {
+      // 1. Cloudflare Functions Proxy
       const proxyUrl = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
       const res = await fetch(proxyUrl);
-      
       const contentType = res.headers.get("content-type");
       if (res.ok && contentType && contentType.includes("application/json")) {
           return await res.json();
       }
-    } catch (e) {
-      // 本地代理失败
-    }
+    } catch (e) { /* Ignore */ }
 
-    // 策略 2: 公共 CORS 代理 (作为备用，防止 Cloudflare Functions 未部署或超额)
     try {
+       // 2. Public Proxy Fallback
        const proxyUrl = `https://corsproxy.io/?${encodeURIComponent(targetUrl)}`;
        const res = await fetch(proxyUrl);
        if (res.ok) return await res.json();
-    } catch (e) {
-       // 公共代理也失败
-    }
+    } catch (e) { /* Ignore */ }
 
-    // 策略 3: 直连 (作为最后尝试，虽然大概率会被跨域拦截)
     try {
+        // 3. Direct Fallback
         const directRes = await fetch(targetUrl);
         if (directRes.ok) return await directRes.json();
     } catch (error) {
-        console.error('All data fetch strategies failed for:', targetUrl);
+        // Silent
     }
-
-    return []; 
+    return null; 
   }
 
-  // --- REST API: Get Ticker ---
+  // --- REST API Methods ---
   async fetchTicker(symbol: string): Promise<TickerData | null> {
     const url = `https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol.toUpperCase()}`;
     const data = await this.fetchViaProxy(url);
-    
     if (data && data.lastPrice) {
       return {
         symbol: data.symbol,
@@ -66,8 +63,6 @@ class BinanceService {
     return null;
   }
 
-  // --- REST API: Get Klines ---
-  
   async fetchSpotKlines(symbol: string, interval: string, limit: number = 500): Promise<KlineData[]> {
     const url = `https://api.binance.com/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
     const data = await this.fetchViaProxy(url);
@@ -80,11 +75,9 @@ class BinanceService {
     return Array.isArray(data) ? data : [];
   }
 
-  // --- REST API: Get Order Book ---
   async fetchOrderBook(symbol: string, limit: number = 20): Promise<OrderBookData | null> {
     const url = `https://fapi.binance.com/fapi/v1/depth?symbol=${symbol.toUpperCase()}&limit=${limit}`;
     const data = await this.fetchViaProxy(url);
-
     if (data && data.bids && data.asks) {
         return {
             bids: data.bids.map((item: string[]) => ({ price: parseFloat(item[0]), qty: parseFloat(item[1]) })),
@@ -94,16 +87,11 @@ class BinanceService {
     return null;
   }
 
-  // --- Advanced Data ---
   async fetchAdvancedData(symbol: string = 'BTCUSDT'): Promise<AdvancedMarketData | null> {
     const oiUrl = `https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol.toUpperCase()}`;
     const lsUrl = `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${symbol.toUpperCase()}&period=5m&limit=1`;
 
-    const [oiJson, lsJson] = await Promise.all([
-      this.fetchViaProxy(oiUrl),
-      this.fetchViaProxy(lsUrl)
-    ]);
-
+    const [oiJson, lsJson] = await Promise.all([this.fetchViaProxy(oiUrl), this.fetchViaProxy(lsUrl)]);
     if (oiJson && oiJson.openInterest && lsJson && Array.isArray(lsJson) && lsJson.length > 0) {
       return {
         openInterest: parseFloat(oiJson.openInterest), 
@@ -113,30 +101,77 @@ class BinanceService {
     return null;
   }
 
-  // --- WebSocket Logic ---
+  // --- Connection Logic (Auto Fallback) ---
   
   connectTicker(symbol: string = 'btcusdt') {
-    if (this.wsTicker) return;
-    this.wsTicker = new WebSocket(`wss://stream.binance.com:443/ws/${symbol}@ticker`);
+    if (this.wsTicker || this.isPollingMode) return;
     
-    this.wsTicker.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        const ticker: TickerData = {
-          symbol: data.s,
-          price: parseFloat(data.c),
-          percentChange: parseFloat(data.P),
-        };
-        this.tickerSubscribers.forEach(cb => cb(ticker));
-      } catch (e) {
-        // Silent fail
-      }
-    };
+    // Try WebSocket
+    try {
+        this.wsTicker = new WebSocket(`wss://stream.binance.com:443/ws/${symbol}@ticker`);
+        
+        // Watchdog: If no message received in 5s, switch to polling
+        const watchdog = setTimeout(() => {
+            if (this.lastTickerPrice === 0) {
+                console.log("WebSocket inactive, switching to Polling Mode...");
+                this.switchToPolling(symbol);
+            }
+        }, 5000);
 
-    this.wsTicker.onclose = () => { 
-        this.wsTicker = null;
-        setTimeout(() => this.connectTicker(symbol), 5000); 
-    };
+        this.wsTicker.onopen = () => {
+            console.log("WebSocket Connected");
+        };
+
+        this.wsTicker.onmessage = (event) => {
+          clearTimeout(watchdog);
+          try {
+            const data = JSON.parse(event.data);
+            const price = parseFloat(data.c);
+            this.lastTickerPrice = price;
+            const ticker: TickerData = {
+              symbol: data.s,
+              price: price,
+              percentChange: parseFloat(data.P),
+            };
+            this.tickerSubscribers.forEach(cb => cb(ticker));
+          } catch (e) { }
+        };
+
+        this.wsTicker.onerror = () => {
+             console.log("WebSocket Error, switching to Polling Mode...");
+             this.switchToPolling(symbol);
+        };
+
+        this.wsTicker.onclose = () => { 
+            this.wsTicker = null;
+            if (!this.isPollingMode) setTimeout(() => this.connectTicker(symbol), 3000); 
+        };
+    } catch (e) {
+        this.switchToPolling(symbol);
+    }
+  }
+
+  // Fallback: Use HTTP Proxy to poll data if WS fails (e.g. blocked by firewall)
+  private switchToPolling(symbol: string) {
+      if (this.isPollingMode) return;
+      this.isPollingMode = true;
+      if (this.wsTicker) {
+          this.wsTicker.close();
+          this.wsTicker = null;
+      }
+
+      console.log("⚠️ Starting Polling Mode (Proxy Fallback)");
+
+      // Poll Ticker every 3s
+      this.pollingInterval = setInterval(async () => {
+          const ticker = await this.fetchTicker(symbol);
+          if (ticker) {
+              this.tickerSubscribers.forEach(cb => cb(ticker));
+          }
+      }, 3000);
+
+      // Trigger initial fetch
+      this.fetchTicker(symbol).then(t => t && this.tickerSubscribers.forEach(cb => cb(t)));
   }
 
   subscribeTicker(callback: TickerCallback) {
@@ -144,39 +179,35 @@ class BinanceService {
     return () => { this.tickerSubscribers = this.tickerSubscribers.filter(cb => cb !== callback); };
   }
 
-  // --- WebSocket Streaming for Klines ---
+  // --- Klines Streaming ---
   
   connectSpotStream(streams: string[]) {
-    if (this.wsSpot) {
-      this.wsSpot.close();
-      this.wsSpot = null;
-    }
-    const streamString = streams.join('/');
-    this.wsSpot = new WebSocket(`wss://stream.binance.com:443/stream?streams=${streamString}`);
+    // If we are already in polling mode, we rely on the main App.tsx periodic updates or REST calls
+    // But to be safe, we can try WS for klines too, but it will likely fail if Ticker WS failed.
+    if (this.isPollingMode) return; 
+
+    if (this.wsSpot) { this.wsSpot.close(); this.wsSpot = null; }
     
-    this.wsSpot.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.data && msg.data.k) {
-          const k = msg.data.k;
-          const klineArray: KlineData = [
-            k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
-          ];
-          this.notifyKline(msg.data.s, k.i, klineArray, 'SPOT');
-        }
-      } catch (e) { console.error(e) }
-    };
+    try {
+        const streamString = streams.join('/');
+        this.wsSpot = new WebSocket(`wss://stream.binance.com:443/stream?streams=${streamString}`);
+        this.wsSpot.onmessage = (event) => this.handleKlineMessage(event, 'SPOT');
+        this.wsSpot.onerror = () => {}; // Ignore, chart will just be static until refresh
+    } catch(e) {}
   }
 
   connectFuturesStream(streams: string[]) {
-    if (this.wsFutures) {
-      this.wsFutures.close();
-      this.wsFutures = null;
-    }
-    const streamString = streams.join('/');
-    this.wsFutures = new WebSocket(`wss://fstream.binance.com/stream?streams=${streamString}`);
+    if (this.isPollingMode) return;
     
-    this.wsFutures.onmessage = (event) => {
+    if (this.wsFutures) { this.wsFutures.close(); this.wsFutures = null; }
+    try {
+        const streamString = streams.join('/');
+        this.wsFutures = new WebSocket(`wss://fstream.binance.com/stream?streams=${streamString}`);
+        this.wsFutures.onmessage = (event) => this.handleKlineMessage(event, 'FUTURES');
+    } catch(e) {}
+  }
+
+  private handleKlineMessage(event: MessageEvent, type: string) {
       try {
         const msg = JSON.parse(event.data);
         if (msg.data && msg.data.k) {
@@ -184,10 +215,9 @@ class BinanceService {
           const klineArray: KlineData = [
             k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
           ];
-          this.notifyKline(msg.data.s, k.i, klineArray, 'FUTURES');
+          this.notifyKline(msg.data.s, k.i, klineArray, type);
         }
-      } catch (e) { console.error(e) }
-    };
+      } catch (e) { }
   }
 
   subscribeKline(callback: KlineCallback) {
@@ -199,32 +229,26 @@ class BinanceService {
     this.klineSubscribers.forEach(cb => cb(symbol, interval, data, type));
   }
 
-  // --- WebSocket Liquidation Stream ---
+  // --- Liquidation Stream ---
   connectLiquidationStream(symbol: string = 'btcusdt') {
-    if (this.wsLiquidation) return;
-    this.wsLiquidation = new WebSocket(`wss://fstream.binance.com/ws/${symbol}@forceOrder`);
-
-    this.wsLiquidation.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.e === 'forceOrder') {
-          const o = msg.o;
-          const eventData: LiquidationEvent = {
-            symbol: o.s,
-            side: o.S,
-            price: parseFloat(o.ap),
-            qty: parseFloat(o.q),
-            time: msg.E
-          };
-          this.liquidationSubscribers.forEach(cb => cb(eventData));
-        }
-      } catch (e) { console.error(e) }
-    };
-
-    this.wsLiquidation.onclose = () => {
-        this.wsLiquidation = null;
-        setTimeout(() => this.connectLiquidationStream(symbol), 5000);
-    }
+     if (this.isPollingMode) return;
+     // Liquidation WS logic...
+     if (this.wsLiquidation) return;
+     try {
+         this.wsLiquidation = new WebSocket(`wss://fstream.binance.com/ws/${symbol}@forceOrder`);
+         this.wsLiquidation.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.e === 'forceOrder') {
+              const o = msg.o;
+              const eventData: LiquidationEvent = {
+                symbol: o.s, side: o.S, price: parseFloat(o.ap), qty: parseFloat(o.q), time: msg.E
+              };
+              this.liquidationSubscribers.forEach(cb => cb(eventData));
+            }
+          } catch (e) { }
+        };
+     } catch(e) {}
   }
 
   subscribeLiquidation(callback: LiquidationCallback) {
