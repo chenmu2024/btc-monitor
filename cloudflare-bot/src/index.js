@@ -3,10 +3,18 @@
  * BTC 7x24 Cloudflare Monitor
  * 运行机制: Cron Trigger (每分钟触发)
  * 功能: 复刻前端 SmartMonitor 的核心逻辑 (资金流、深度墙、RSI)
+ * 通知方式: Email (Resend API)
  */
 
 const CONFIG = {
   SYMBOL: 'BTCUSDT',
+  // 邮件配置
+  // 1. 去 https://resend.com 注册获取 API Key
+  // 2. 将 API Key 填入 Cloudflare 后台变量或下方 (生产环境建议用 Cloudflare 环境变量)
+  EMAIL_API_KEY: 're_becoqk6f_Pemb65UXXCGv6NN9gya5sP3p', // 你的 Resend API Key
+  EMAIL_TO: '1366629390@qq.com', // 接收通知的邮箱
+  EMAIL_FROM: 'BTC Monitor <onboarding@resend.dev>', // 发件人 (Resend 默认测试发件人，绑定域名后可改)
+  
   // 阈值设置 (可以根据波动率调整)
   THRESHOLDS: {
     LARGE_WALL: 5000000,     // 500万U 挂单墙
@@ -19,32 +27,66 @@ const CONFIG = {
 // --- 辅助函数 ---
 const formatLarge = (num) => (num / 10000).toFixed(2) + '万';
 
-// 发送 Telegram 消息
+// 发送 Email 消息 (使用 Resend API)
 async function sendAlert(env, title, message, level = 'INFO') {
-  const token = env.TELEGRAM_BOT_TOKEN;
-  const chatId = env.TELEGRAM_CHAT_ID;
+  const apiKey = env.RESEND_API_KEY || CONFIG.EMAIL_API_KEY;
+  const toEmail = env.EMAIL_TO || CONFIG.EMAIL_TO;
 
-  if (!token || !chatId) {
-    console.log('Missing Telegram Config');
+  if (!apiKey || apiKey.includes('re_123')) {
+    console.log('Missing Email API Key');
+    return;
+  }
+  
+  // 检查是否修改了默认邮箱
+  if (toEmail.includes('example.com')) {
+    console.log('配置错误: 请先在代码中修改 EMAIL_TO 为你的真实邮箱地址');
     return;
   }
 
   const icon = level === 'BULL' ? '🟢' : level === 'BEAR' ? '🔴' : '⚠️';
-  const text = `${icon} <b>${title}</b>\n\n${message}\n\n⏱ ${new Date().toISOString().substring(11, 16)} (UTC)`;
+  const subject = `${icon} ${title} - BTC 监控警报`;
+  const time = new Date().toISOString().substring(11, 16) + ' (UTC)';
+  
+  // 构建 HTML 邮件内容
+  const htmlContent = `
+    <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #eee; border-radius: 8px;">
+      <h2 style="color: ${level === 'BULL' ? '#0ecb81' : level === 'BEAR' ? '#f6465d' : '#333'};">
+        ${icon} ${title}
+      </h2>
+      <p style="font-size: 16px; line-height: 1.6; color: #555;">
+        ${message.replace(/\n/g, '<br>')}
+      </p>
+      <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;">
+      <p style="font-size: 12px; color: #999;">
+        ⏱ 触发时间: ${time}<br>
+        🤖 来自 Cloudflare Worker 监控机器人
+      </p>
+    </div>
+  `;
 
   try {
-    const url = `https://api.telegram.org/bot${token}/sendMessage`;
-    await fetch(url, {
+    const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
       body: JSON.stringify({
-        chat_id: chatId,
-        text: text,
-        parse_mode: 'HTML'
+        from: CONFIG.EMAIL_FROM,
+        to: [toEmail],
+        subject: subject,
+        html: htmlContent
       })
     });
+
+    if (!res.ok) {
+        const err = await res.text();
+        console.error('Email Send Failed:', err);
+    } else {
+        console.log('Email Sent Successfully');
+    }
   } catch (e) {
-    console.error('Telegram Send Failed', e);
+    console.error('Network Error Sending Email', e);
   }
 }
 
@@ -65,10 +107,9 @@ function calculateRSI(closes, period = 14) {
 async function checkMarket(env) {
   try {
     // 1. 获取数据 (并行请求以提高速度)
-    // Cloudflare Worker 中使用原生 fetch
     const [tickerRes, klineRes, depthRes] = await Promise.all([
       fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${CONFIG.SYMBOL}`),
-      fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${CONFIG.SYMBOL}&interval=1h&limit=20`), // 用合约K线看资金更准
+      fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${CONFIG.SYMBOL}&interval=1h&limit=20`),
       fetch(`https://fapi.binance.com/fapi/v1/depth?symbol=${CONFIG.SYMBOL}&limit=20`)
     ]);
 
@@ -101,8 +142,7 @@ async function checkMarket(env) {
 
     // --- B. 资金流与技术分析 (Smart Money) ---
     const checkFlow = async () => {
-        // 取最近完成的一根K线 (倒数第二根，因为倒数第一根还没走完)
-        // 但为了实时性，我们也可以分析当前正在走的这根 (klines.length - 1)
+        // 取最近完成的一根K线
         const lastK = klines[klines.length - 1]; 
         const openPrice = parseFloat(lastK[1]);
         const closePrice = parseFloat(lastK[4]);
