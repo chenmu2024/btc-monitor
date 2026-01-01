@@ -17,31 +17,38 @@ class BinanceService {
 
   // --- Proxy Helper ---
   private async fetchViaProxy(targetUrl: string): Promise<any> {
-    // Check if we are in dev mode or prod
-    const isDev = window.location.hostname === 'localhost';
-    
-    // In production (Cloudflare Pages), use the local function proxy
-    const proxyUrl = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
-    
+    // 策略 1: 优先使用 Cloudflare Pages Functions (本地代理)
+    // 我们直接使用相对路径 /api/proxy，这样无论域名是什么，都会请求到同源的后端
     try {
-        // 1. Try Proxy first
-        const res = await fetch(proxyUrl);
-        
-        if (res.ok) {
-            return await res.json();
-        }
-
-        // 2. Fallback: Direct Fetch (Only works if CORS allows or in certain environments)
-        // Usually fails in browser for Binance, but good for local debugging if proxy is down
-        console.warn(`Proxy failed (${res.status}), trying direct fetch...`);
-        const directRes = await fetch(targetUrl);
-        if (!directRes.ok) throw new Error(`Direct fetch failed: ${directRes.status}`);
-        return await directRes.json();
-
-    } catch (error) {
-        console.error('Data fetch error:', error);
-        return []; // Return empty array on error to prevent crashes
+      const proxyUrl = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
+      const res = await fetch(proxyUrl);
+      
+      const contentType = res.headers.get("content-type");
+      if (res.ok && contentType && contentType.includes("application/json")) {
+          return await res.json();
+      }
+    } catch (e) {
+      // 本地代理失败
     }
+
+    // 策略 2: 公共 CORS 代理 (作为备用，防止 Cloudflare Functions 未部署或超额)
+    try {
+       const proxyUrl = `https://corsproxy.io/?${encodeURIComponent(targetUrl)}`;
+       const res = await fetch(proxyUrl);
+       if (res.ok) return await res.json();
+    } catch (e) {
+       // 公共代理也失败
+    }
+
+    // 策略 3: 直连 (作为最后尝试，虽然大概率会被跨域拦截)
+    try {
+        const directRes = await fetch(targetUrl);
+        if (directRes.ok) return await directRes.json();
+    } catch (error) {
+        console.error('All data fetch strategies failed for:', targetUrl);
+    }
+
+    return []; 
   }
 
   // --- REST API: Get Ticker ---
@@ -49,7 +56,6 @@ class BinanceService {
     const url = `https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol.toUpperCase()}`;
     const data = await this.fetchViaProxy(url);
     
-    // Validate data structure
     if (data && data.lastPrice) {
       return {
         symbol: data.symbol,
@@ -60,7 +66,7 @@ class BinanceService {
     return null;
   }
 
-  // --- REST API: Get Klines (Ascending Order) ---
+  // --- REST API: Get Klines ---
   
   async fetchSpotKlines(symbol: string, interval: string, limit: number = 500): Promise<KlineData[]> {
     const url = `https://api.binance.com/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`;
@@ -74,7 +80,7 @@ class BinanceService {
     return Array.isArray(data) ? data : [];
   }
 
-  // --- REST API: Get Order Book (Depth) ---
+  // --- REST API: Get Order Book ---
   async fetchOrderBook(symbol: string, limit: number = 20): Promise<OrderBookData | null> {
     const url = `https://fapi.binance.com/fapi/v1/depth?symbol=${symbol.toUpperCase()}&limit=${limit}`;
     const data = await this.fetchViaProxy(url);
@@ -88,7 +94,7 @@ class BinanceService {
     return null;
   }
 
-  // --- Advanced Data (OI & LS Ratio) ---
+  // --- Advanced Data ---
   async fetchAdvancedData(symbol: string = 'BTCUSDT'): Promise<AdvancedMarketData | null> {
     const oiUrl = `https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol.toUpperCase()}`;
     const lsUrl = `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${symbol.toUpperCase()}&period=5m&limit=1`;
@@ -98,7 +104,6 @@ class BinanceService {
       this.fetchViaProxy(lsUrl)
     ]);
 
-    // Validate responses
     if (oiJson && oiJson.openInterest && lsJson && Array.isArray(lsJson) && lsJson.length > 0) {
       return {
         openInterest: parseFloat(oiJson.openInterest), 
@@ -112,7 +117,6 @@ class BinanceService {
   
   connectTicker(symbol: string = 'btcusdt') {
     if (this.wsTicker) return;
-    // Using standard port 443 for better firewall compatibility
     this.wsTicker = new WebSocket(`wss://stream.binance.com:443/ws/${symbol}@ticker`);
     
     this.wsTicker.onmessage = (event) => {
@@ -125,13 +129,12 @@ class BinanceService {
         };
         this.tickerSubscribers.forEach(cb => cb(ticker));
       } catch (e) {
-        // Silent fail on parse error
+        // Silent fail
       }
     };
 
     this.wsTicker.onclose = () => { 
         this.wsTicker = null;
-        // Reconnect after 5s
         setTimeout(() => this.connectTicker(symbol), 5000); 
     };
   }
@@ -156,7 +159,6 @@ class BinanceService {
         const msg = JSON.parse(event.data);
         if (msg.data && msg.data.k) {
           const k = msg.data.k;
-          // [time, open, high, low, close, volume, closeTime, quoteVol, trades, takerBase, takerQuote, ignore]
           const klineArray: KlineData = [
             k.t, k.o, k.h, k.l, k.c, k.v, k.T, k.q, k.n, k.V, k.Q, k.B
           ];
@@ -200,7 +202,6 @@ class BinanceService {
   // --- WebSocket Liquidation Stream ---
   connectLiquidationStream(symbol: string = 'btcusdt') {
     if (this.wsLiquidation) return;
-    // Liquidation stream is on fstream
     this.wsLiquidation = new WebSocket(`wss://fstream.binance.com/ws/${symbol}@forceOrder`);
 
     this.wsLiquidation.onmessage = (event) => {
@@ -210,7 +211,7 @@ class BinanceService {
           const o = msg.o;
           const eventData: LiquidationEvent = {
             symbol: o.s,
-            side: o.S, // SELL = Long Liquidated, BUY = Short Liquidated
+            side: o.S,
             price: parseFloat(o.ap),
             qty: parseFloat(o.q),
             time: msg.E
