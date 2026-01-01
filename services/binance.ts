@@ -90,12 +90,19 @@ class BinanceService {
   async fetchAdvancedData(symbol: string = 'BTCUSDT'): Promise<AdvancedMarketData | null> {
     const oiUrl = `https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol.toUpperCase()}`;
     const lsUrl = `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${symbol.toUpperCase()}&period=5m&limit=1`;
+    const premiumUrl = `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol.toUpperCase()}`;
 
-    const [oiJson, lsJson] = await Promise.all([this.fetchViaProxy(oiUrl), this.fetchViaProxy(lsUrl)]);
+    const [oiJson, lsJson, premiumJson] = await Promise.all([
+        this.fetchViaProxy(oiUrl), 
+        this.fetchViaProxy(lsUrl),
+        this.fetchViaProxy(premiumUrl)
+    ]);
+
     if (oiJson && oiJson.openInterest && lsJson && Array.isArray(lsJson) && lsJson.length > 0) {
       return {
         openInterest: parseFloat(oiJson.openInterest), 
         longShortRatio: parseFloat(lsJson[0].longShortRatio),
+        fundingRate: premiumJson ? parseFloat(premiumJson.lastFundingRate) : 0
       };
     }
     return null;

@@ -2,7 +2,6 @@
 import React, { useEffect, useRef } from 'react';
 import { createChart, ColorType, IChartApi, ISeriesApi, SeriesMarker, Time } from 'lightweight-charts';
 import { KlineData, AnalysisSignal, SignalSeverity } from '../types';
-import { calculateVWAP } from '../services/analysis';
 
 interface KlineChartProps {
   data: KlineData[];

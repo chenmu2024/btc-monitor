@@ -22,6 +22,7 @@ export interface TickerData {
 export interface AdvancedMarketData {
   openInterest: number; // 持仓量 (Contracts or Coins)
   longShortRatio: number; // 多空人数比
+  fundingRate: number; // 资金费率
 }
 
 export interface OrderBookLevel {
@@ -74,7 +75,7 @@ export interface AnalysisSignal {
   unixtime: number; // For chart positioning
   title: string;
   message: string;
-  type: 'SPOT' | 'FUTURES' | 'DEPTH' | 'TECHNICAL' | 'LIQUIDATION';
+  type: 'SPOT' | 'FUTURES' | 'DEPTH' | 'TECHNICAL' | 'LIQUIDATION' | 'SWING'; // Added SWING type
   severity: SignalSeverity;
   score: number; // 1 to 5 stars
   tags: string[];

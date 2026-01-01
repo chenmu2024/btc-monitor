@@ -168,7 +168,7 @@ const App: React.FC = () => {
             advancedData, 
             orderBook,
             futuresKlinesRef.current,
-            spotKlinesRef.current,
+            spotKlinesRef.current, // Pass the whole ref object which contains '1d', '4h' etc.
             liquidationsRef.current
         );
         
@@ -224,14 +224,16 @@ const App: React.FC = () => {
 
         const intervals = ['5m', '15m', '30m', '1h', '4h', '1d'];
         
+        // Fetch Spot History
         await Promise.all(intervals.map(async (int) => {
-             const limit = int === '1d' ? 1000 : 100;
+             const limit = int === '1d' ? 365 : 100; // Need more history for Daily (SMA200 etc)
              const data = await binanceService.fetchSpotKlines('btcusdt', int, limit);
              if (data.length > 0) spotKlinesRef.current[int] = data;
         }));
 
+        // Fetch Futures History
         await Promise.all(intervals.map(async (int) => {
-             const limit = int === '1d' ? 1500 : 100;
+             const limit = int === '1d' ? 365 : 100;
              const data = await binanceService.fetchFuturesKlines('btcusdt', int, limit);
              if (data.length > 0) futuresKlinesRef.current[int] = data;
         }));
@@ -272,7 +274,8 @@ const App: React.FC = () => {
                list[lastIdx] = data; 
            } else if (data[0] > lastKline[0]) {
                list.push(data); 
-               if (list.length > 1500) list.shift();
+               // Keep buffer size manageable but enough for indicators
+               if (list.length > 500) list.shift();
            }
        }
        
@@ -324,6 +327,11 @@ const App: React.FC = () => {
               <div className="flex gap-4 mt-1 text-xs text-gray-400">
                 <span>持仓量(OI): {advancedData ? formatLargeNumber(advancedData.openInterest) : '--'}</span>
                 <span>多空比: {advancedData ? advancedData.longShortRatio.toFixed(2) : '--'}</span>
+                {advancedData && (
+                    <span className={advancedData.fundingRate > 0.01 ? 'text-[#f6465d]' : advancedData.fundingRate < 0 ? 'text-[#0ecb81]' : 'text-gray-400'}>
+                        费率: {(advancedData.fundingRate * 100).toFixed(4)}%
+                    </span>
+                )}
               </div>
             </div>
           </div>
