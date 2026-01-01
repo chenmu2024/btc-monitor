@@ -50,15 +50,39 @@ const getAvgTradeSize = (k: KlineData): number => {
     return numTrades > 0 ? quoteVol / numTrades : 0;
 }
 
+// Calculate Anchored VWAP (e.g., Monthly)
+const calculateAnchoredVWAP = (klines: KlineData[], anchorTimestamp: number): number | null => {
+    let cumVol = 0;
+    let cumVolPrice = 0;
+    let foundStart = false;
+
+    for (const k of klines) {
+        if (k[0] >= anchorTimestamp) {
+            foundStart = true;
+            const high = parseFloat(k[2]);
+            const low = parseFloat(k[3]);
+            const close = parseFloat(k[4]);
+            const vol = parseFloat(k[7]); // Quote volume
+            const typicalPrice = (high + low + close) / 3;
+            
+            cumVol += vol;
+            cumVolPrice += (typicalPrice * vol);
+        }
+    }
+
+    return foundStart && cumVol > 0 ? cumVolPrice / cumVol : null;
+}
+
 const generateId = (prefix: string, label: string) => `${prefix}-${label}-${new Date().getMinutes()}`;
 
 /**
- * Smart Money Analysis Engine V5 (Swing Trading Edition)
+ * Smart Money Analysis Engine V6 (Institutional Swing Edition)
  * Includes:
- * 1. Swing Trend Analysis (Daily EMA Crosses)
- * 2. Cumulative Flow Accumulation (Multi-day)
- * 3. Funding Rate Overheating Check
- * 4. Volatility Compression (Daily)
+ * 1. Monthly VWAP (Institutional Cost Basis)
+ * 2. 30-Day Structural Levels (Support/Resistance)
+ * 3. Swing Trend Analysis (Daily EMA Crosses)
+ * 4. Cumulative Flow Accumulation (Multi-day)
+ * 5. Funding Rate Overheating Check
  */
 export const analyzeMarket = (
   spotData: FlowDataRow[],
@@ -92,8 +116,110 @@ export const analyzeMarket = (
   }
 
   // =========================================================
-  // 1. SWING TREND ANALYSIS (波段趋势)
-  // Logic: EMA20 vs EMA50 on Daily Chart
+  // 1. INSTITUTIONAL COST BASIS (月度 VWAP)
+  // Logic: Calculate VWAP from the 1st day of current month
+  // =========================================================
+  if (spotDaily.length > 0) {
+      const now = new Date();
+      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+      const mVWAP = calculateAnchoredVWAP(spotDaily, startOfMonth);
+
+      if (mVWAP) {
+          // Price Reclaimed Monthly VWAP (Bullish)
+          const prevDay = spotDaily[spotDaily.length - 2];
+          if (prevDay && parseFloat(prevDay[4]) < mVWAP && currentPrice > mVWAP && currentPrice > parseFloat(prevDay[2])) {
+               signals.push({
+                  id: generateId('SWING', 'MVWAP_RECLAIM'),
+                  timestamp: currentTimeStr,
+                  unixtime: nowUnix,
+                  title: '突破月度机构成本线 (MVWAP)',
+                  message: `价格强势站上本月成交量加权均价($${mVWAP.toFixed(0)})。这通常意味着机构本月转为浮盈状态，可能开启波段拉升。`,
+                  type: 'SWING',
+                  severity: SignalSeverity.BULLISH,
+                  score: 5,
+                  tags: ['机构', '成本线'],
+                  price: currentPrice
+               });
+          }
+          
+          // Price Lost Monthly VWAP (Bearish)
+          if (prevDay && parseFloat(prevDay[4]) > mVWAP && currentPrice < mVWAP) {
+              signals.push({
+                  id: generateId('SWING', 'MVWAP_LOST'),
+                  timestamp: currentTimeStr,
+                  unixtime: nowUnix,
+                  title: '跌破月度机构成本线',
+                  message: `价格跌破本月VWAP($${mVWAP.toFixed(0)})。机构资金转为浮亏，可能引发进一步抛压。`,
+                  type: 'SWING',
+                  severity: SignalSeverity.BEARISH,
+                  score: 4,
+                  tags: ['机构', '风险'],
+                  price: currentPrice
+               });
+          }
+      }
+  }
+
+  // =========================================================
+  // 2. STRUCTURAL LEVELS (30日高低点)
+  // Logic: Find Highest High and Lowest Low of last 30 days
+  // =========================================================
+  if (spotDaily.length >= 30) {
+      const last30 = spotDaily.slice(-30);
+      const highestHigh = Math.max(...last30.map(k => parseFloat(k[2])));
+      const lowestLow = Math.min(...last30.map(k => parseFloat(k[3])));
+
+      // Testing Resistance
+      if ((highestHigh - currentPrice) / currentPrice < 0.01 && currentPrice < highestHigh) {
+           signals.push({
+              id: generateId('SWING', 'TEST_RES'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '测试月线阻力位',
+              message: `价格逼近近30天最高点 $${highestHigh.toFixed(0)}。关注能否放量突破，突破即打开波段上涨空间。`,
+              type: 'SWING',
+              severity: SignalSeverity.NEUTRAL,
+              score: 3,
+              tags: ['结构', '阻力'],
+              price: currentPrice
+           });
+      }
+
+      // Breakout Resistance
+      if (currentPrice > highestHigh) {
+          signals.push({
+              id: generateId('SWING', 'BREAK_RES'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '突破月线新高',
+              message: `价格创下近30天新高，波段上升空间打开。顺势做多信号。`,
+              type: 'SWING',
+              severity: SignalSeverity.BULLISH,
+              score: 5,
+              tags: ['突破', '新高'],
+              price: currentPrice
+           });
+      }
+
+      // Testing Support
+      if ((currentPrice - lowestLow) / lowestLow < 0.01 && currentPrice > lowestLow) {
+           signals.push({
+              id: generateId('SWING', 'TEST_SUP'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '回踩月线支撑位',
+              message: `价格回踩近30天最低点 $${lowestLow.toFixed(0)}。若不破则是盈亏比极佳的波段买点。`,
+              type: 'SWING',
+              severity: SignalSeverity.BULLISH,
+              score: 4,
+              tags: ['结构', '支撑'],
+              price: currentPrice
+           });
+      }
+  }
+
+  // =========================================================
+  // 3. SWING TREND ANALYSIS (日线 EMA)
   // =========================================================
   if (futuresDaily.length >= 60) {
       const closes = futuresDaily.map(k => parseFloat(k[4]));
@@ -103,14 +229,13 @@ export const analyzeMarket = (
       const prevEma20 = calculateEMA(prevCloses, 20);
       const prevEma50 = calculateEMA(prevCloses, 50);
 
-      // Golden Cross Condition (Trend Start)
       if (prevEma20 <= prevEma50 && ema20 > ema50) {
            signals.push({
               id: generateId('SWING', 'GOLDEN_CROSS'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
               title: '日线金叉 (趋势启动)',
-              message: `日线级别 EMA20 上穿 EMA50。这是一个经典的波段上涨启动信号，趋势大概率转多。`,
+              message: `日线级别 EMA20 上穿 EMA50。这是一个经典的波段上涨启动信号。`,
               type: 'SWING',
               severity: SignalSeverity.BULLISH,
               score: 5,
@@ -119,46 +244,39 @@ export const analyzeMarket = (
            });
       }
 
-      // Strong Bullish Trend Alignment
-      if (ema20 > ema50 && currentPrice > ema20) {
-           // No alert needed for "Just Holding", but if price pulls back to EMA20, it's a buy
-           if ((currentPrice - ema20) / ema20 < 0.02) {
-               signals.push({
-                  id: generateId('SWING', 'EMA20_SUPPORT'),
-                  timestamp: currentTimeStr,
-                  unixtime: nowUnix,
-                  title: '日线趋势回调到位',
-                  message: `大趋势向上(EMA20>50)，价格回踩EMA20支撑。这是波段交易的最佳加仓点。`,
-                  type: 'SWING',
-                  severity: SignalSeverity.BULLISH,
-                  score: 4,
-                  tags: ['趋势', '回踩'],
-                  price: currentPrice
-               });
-           }
+      if (ema20 > ema50 && currentPrice > ema20 && (currentPrice - ema20) / ema20 < 0.02) {
+           signals.push({
+              id: generateId('SWING', 'EMA20_SUPPORT'),
+              timestamp: currentTimeStr,
+              unixtime: nowUnix,
+              title: '日线趋势回调到位',
+              message: `大趋势向上，价格回踩 EMA20 支撑。波段交易的最佳加仓点。`,
+              type: 'SWING',
+              severity: SignalSeverity.BULLISH,
+              score: 4,
+              tags: ['趋势', '回踩'],
+              price: currentPrice
+           });
       }
   }
 
   // =========================================================
-  // 2. CUMULATIVE FLOW ACCUMULATION (累计吸筹)
-  // Logic: Calculate Net Flow over last 7 days
+  // 4. CUMULATIVE FLOW (7天吸筹)
   // =========================================================
   if (spotDaily.length >= 7) {
       const last7Days = spotDaily.slice(-7);
       const cumulativeFlow = last7Days.reduce((acc, k) => acc + getKlineFlow(k), 0);
-      
       const priceStart = parseFloat(last7Days[0][1]);
       const priceEnd = parseFloat(last7Days[6][4]);
       const priceChange = (priceEnd - priceStart) / priceStart;
 
-      // Accumulation: High Inflow (>100M) but price flat/down (<5%)
-      if (cumulativeFlow > 100000000 && priceChange < 0.05) {
+      if (cumulativeFlow > 100000000 && Math.abs(priceChange) < 0.05) {
            signals.push({
               id: generateId('SWING', 'ACCUMULATION_7D'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
               title: '波段主力吸筹 (7天)',
-              message: `过去7天现货资金净流入达 ${formatLargeNumber(cumulativeFlow)}，但价格仅变动 ${(priceChange*100).toFixed(1)}%。资金在持续囤积，蓄势待发。`,
+              message: `过去7天现货资金净流入达 ${formatLargeNumber(cumulativeFlow)}，但价格波动极小。资金在持续囤积，蓄势待发。`,
               type: 'SWING',
               severity: SignalSeverity.BULLISH,
               score: 5,
@@ -169,20 +287,17 @@ export const analyzeMarket = (
   }
 
   // =========================================================
-  // 3. FUNDING RATE / SENTIMENT (费率/情绪)
-  // Logic: Funding Rate Check
+  // 5. FUNDING RATE CHECK
   // =========================================================
   if (advancedData) {
       const fr = advancedData.fundingRate;
-      
-      // Extremely High Funding (> 0.05%) -> Market Overheated
       if (fr > 0.05) {
           signals.push({
               id: generateId('SWING', 'HIGH_FR'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
               title: '费率过热风险',
-              message: `资金费率高达 ${(fr * 100).toFixed(4)}% (年化 ${(fr * 3 * 365).toFixed(0)}%)。多头极度拥挤，波段持仓成本过高，谨防大回调清洗。`,
+              message: `资金费率高达 ${(fr * 100).toFixed(4)}%。多头极度拥挤，谨防大回调清洗。`,
               type: 'SWING',
               severity: SignalSeverity.BEARISH,
               score: 4,
@@ -190,15 +305,13 @@ export const analyzeMarket = (
               price: currentPrice
           });
       }
-      
-      // Negative Funding -> Bearish Sentiment Extreme (Good for contrarian Long)
       if (fr < -0.005) {
           signals.push({
               id: generateId('SWING', 'NEG_FR'),
               timestamp: currentTimeStr,
               unixtime: nowUnix,
               title: '负费率抄底机会',
-              message: `资金费率低至 ${(fr * 100).toFixed(4)}%。市场极度看空，空头在通过费率补贴多头，是波段反向做多的良机。`,
+              message: `资金费率低至 ${(fr * 100).toFixed(4)}%。市场极度看空，是波段反向做多的良机。`,
               type: 'SWING',
               severity: SignalSeverity.BULLISH,
               score: 4,
@@ -209,8 +322,7 @@ export const analyzeMarket = (
   }
 
   // =========================================================
-  // 4. VOLATILITY COMPRESSION (日线盘整)
-  // Logic: Daily Bollinger Bandwidth or simple StdDev
+  // 6. VOLATILITY COMPRESSION (VCP)
   // =========================================================
   if (spotDaily.length >= 20) {
       const closes = spotDaily.slice(-20).map(k => parseFloat(k[4]));
@@ -218,18 +330,15 @@ export const analyzeMarket = (
       const mean = closes.reduce((a, b) => a + b, 0) / closes.length;
       const volatility = stdDev / mean;
 
-      // Low Volatility on Daily (< 2%)
       if (volatility < 0.02) {
-          // Check recent flow to see direction
           const recentFlow = spotDaily.slice(-3).reduce((acc, k) => acc + getKlineFlow(k), 0);
-          
           if (recentFlow > 50000000) {
                signals.push({
                   id: generateId('SWING', 'VCP_BULL'),
                   timestamp: currentTimeStr,
                   unixtime: nowUnix,
                   title: '日线极度缩量 (变盘前夕)',
-                  message: `日线波动率降至冰点(${(volatility*100).toFixed(2)}%)，且近期资金在流入。大级别行情即将爆发(向上概率大)。`,
+                  message: `日线波动率降至冰点(${(volatility*100).toFixed(2)}%)，且近期资金流入。大级别行情即将爆发。`,
                   type: 'SWING',
                   severity: SignalSeverity.BULLISH,
                   score: 5,
@@ -240,16 +349,16 @@ export const analyzeMarket = (
       }
   }
 
-  // --- Retaining Existing Short-term Logics (Whale, MTF, etc) but filter for High Quality ---
+  // --- Short-term Signals (Retained) ---
   
-  // Whale Accumulation (Short term but valid for entry)
+  // Whale Accumulation
   if (spot1h.length >= 24) {
       const currentSpotK = spot1h[spot1h.length - 1];
       const currentAvgTradeSize = getAvgTradeSize(currentSpotK);
       const last24 = spot1h.slice(-25, -1);
       const avgTradeSizeSMA = last24.reduce((acc, k) => acc + getAvgTradeSize(k), 0) / last24.length;
       
-      if (currentAvgTradeSize > avgTradeSizeSMA * 2.5) { // Increased threshold for swing
+      if (currentAvgTradeSize > avgTradeSizeSMA * 2.5) {
            const flow = getKlineFlow(currentSpotK);
            if (flow > 0 && parseFloat(currentSpotK[4]) < parseFloat(currentSpotK[1])) {
                 signals.push({
@@ -268,11 +377,11 @@ export const analyzeMarket = (
       }
   }
 
-  // MTF Confluence (Still very useful for entry timing)
+  // MTF Confluence
   const futures4hData = futuresData.find(r => r.interval === '4h');
   const futures1hData = futuresData.find(r => r.interval === '1h');
   if (futures4hData && futures1hData) {
-      if (futures4hData.netInflow > 50000000 && futures1hData.netInflow > 20000000) { // Higher threshold
+      if (futures4hData.netInflow > 50000000 && futures1hData.netInflow > 20000000) {
            signals.push({
               id: generateId('MTF', 'LONG'),
               timestamp: currentTimeStr,
@@ -288,7 +397,7 @@ export const analyzeMarket = (
       }
   }
   
-  // Support Defense (Key Levels are valid for swing)
+  // Support Defense
   if (klines1h.length > 24) {
       const last24h = klines1h.slice(-24);
       const lowestLow = Math.min(...last24h.map(k => parseFloat(k[3])));
@@ -300,7 +409,7 @@ export const analyzeMarket = (
                   timestamp: currentTimeStr,
                   unixtime: nowUnix,
                   title: '关键支撑位护盘',
-                  message: `价格触及短期低点，出现大量资金承接。可尝试波段建仓，止损设于前低之下。`,
+                  message: `价格触及短期低点，出现大量资金承接。可尝试波段建仓。`,
                   type: 'TECHNICAL',
                   severity: SignalSeverity.BULLISH,
                   score: 4,
