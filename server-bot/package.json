@@ -1,0 +1,16 @@
+
+{
+  "name": "btc-monitor-bot",
+  "version": "1.0.0",
+  "description": "Headless BTC monitor for 24/7 server deployment",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "ws": "^8.16.0",
+    "axios": "^1.6.7",
+    "dotenv": "^16.4.5"
+  }
+}
