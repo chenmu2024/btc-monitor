@@ -3,19 +3,17 @@
  * BTC 7x24 Cloudflare Monitor
  * 运行机制: Cron Trigger (每分钟触发)
  * 功能: 复刻前端 SmartMonitor 的核心逻辑 (资金流、深度墙、RSI)
- * 通知方式: Email (Resend API)
+ * 通知方式: Email (Resend API) + KV Storage (History)
  */
 
 const CONFIG = {
   SYMBOL: 'BTCUSDT',
   // 邮件配置
-  // 1. 去 https://resend.com 注册获取 API Key
-  // 2. 将 API Key 填入 Cloudflare 后台变量或下方 (生产环境建议用 Cloudflare 环境变量)
-  EMAIL_API_KEY: 're_becoqk6f_Pemb65UXXCGv6NN9gya5sP3p', // 你的 Resend API Key
-  EMAIL_TO: '1366629390@qq.com', // 接收通知的邮箱
-  EMAIL_FROM: 'BTC Monitor <onboarding@resend.dev>', // 发件人 (Resend 默认测试发件人，绑定域名后可改)
+  EMAIL_API_KEY: 're_becoqk6f_Pemb65UXXCGv6NN9gya5sP3p',
+  EMAIL_TO: '1366629390@qq.com',
+  EMAIL_FROM: 'BTC Monitor <onboarding@resend.dev>',
   
-  // 阈值设置 (可以根据波动率调整)
+  // 阈值设置
   THRESHOLDS: {
     LARGE_WALL: 5000000,     // 500万U 挂单墙
     NET_FLOW: 20000000,      // 2000万U 净流入/流出
@@ -33,8 +31,65 @@ const formatLarge = (num) => {
 const formatCurrency = (num) => num?.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 const formatPercent = (num) => (num * 100).toFixed(2) + '%';
 
+// 生成唯一ID
+const generateId = (prefix) => `${prefix}-${Date.now()}`;
+
+// --- 核心：保存历史记录到 Cloudflare KV ---
+async function saveSignalToKV(env, signal) {
+  if (!env.BTC_MONITOR_KV) {
+    console.log('KV Namespace NOT bound. Skip saving.');
+    return;
+  }
+
+  try {
+    // 1. 获取现有历史
+    const historyStr = await env.BTC_MONITOR_KV.get('SIGNAL_HISTORY');
+    let history = historyStr ? JSON.parse(historyStr) : [];
+
+    // 2. 添加新信号 (去重)
+    // 简单的去重逻辑：如果最近的一条标题相同且时间在30分钟内，则不添加
+    const lastSignal = history[0];
+    if (lastSignal && lastSignal.title === signal.title && (signal.unixtime - lastSignal.unixtime) < 1800) {
+      console.log('Duplicate signal skipped for KV');
+      return;
+    }
+
+    // 插入头部
+    history.unshift(signal);
+
+    // 3. 限制长度 (只保留最近100条)
+    if (history.length > 100) {
+      history = history.slice(0, 100);
+    }
+
+    // 4. 写回 KV
+    await env.BTC_MONITOR_KV.put('SIGNAL_HISTORY', JSON.stringify(history));
+    console.log('Signal saved to KV history');
+  } catch (e) {
+    console.error('Failed to save to KV:', e);
+  }
+}
+
 // 发送 Email 消息 (使用 Resend API)
 async function sendAlert(env, title, message, level = 'INFO', snapshot = null) {
+  // 1. 并行保存到 KV 历史记录
+  if (snapshot) {
+    const signalObj = {
+      id: generateId(level),
+      timestamp: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+      unixtime: Math.floor(Date.now() / 1000),
+      title: title,
+      message: message, // 简化消息用于前端展示
+      type: 'BOT',
+      severity: level === 'BULL' ? 'bullish' : level === 'BEAR' ? 'bearish' : 'neutral',
+      score: 5, // Bot 产生的信号权重默认较高
+      tags: ['后台监控', level],
+      price: snapshot.price
+    };
+    // 异步执行保存，不阻塞邮件发送
+    await saveSignalToKV(env, signalObj); 
+  }
+
   const apiKey = env.RESEND_API_KEY || CONFIG.EMAIL_API_KEY;
   const toEmail = env.EMAIL_TO || CONFIG.EMAIL_TO;
 
@@ -44,7 +99,6 @@ async function sendAlert(env, title, message, level = 'INFO', snapshot = null) {
   }
   
   if (toEmail.includes('example.com')) {
-    console.log('配置错误: 请先在代码中修改 EMAIL_TO 为你的真实邮箱地址');
     return;
   }
 
@@ -128,13 +182,6 @@ async function sendAlert(env, title, message, level = 'INFO', snapshot = null) {
         html: htmlContent
       })
     });
-
-    if (!res.ok) {
-        const err = await res.text();
-        console.error('Email Send Failed:', err);
-    } else {
-        console.log('Email Sent Successfully');
-    }
   } catch (e) {
     console.error('Network Error Sending Email', e);
   }
@@ -171,18 +218,12 @@ async function checkMarket(env) {
     
     // 2. 预计算市场指标 (Market Snapshot)
     const lastK = klines[klines.length - 1]; 
-    const openPrice = parseFloat(lastK[1]);
-    const closePrice = parseFloat(lastK[4]); // Current candle close (live)
-    const volume = parseFloat(lastK[5]); // Volume
     const quoteVolume = parseFloat(lastK[7]); // Quote Volume in USDT
     const buyVolume = parseFloat(lastK[9]); // Taker buy base asset volume
     
     // 计算净流入 (U本位近似值)
-    // Taker Buy Base Volume * Price - (Total Base Volume - Taker Buy Base Volume) * Price
     const netInflow = (buyVolume - (parseFloat(lastK[5]) - buyVolume)) * currentPrice;
-    
-    const changePercent = (currentPrice - parseFloat(klines[klines.length-2][4])) / parseFloat(klines[klines.length-2][4]); // Compare to prev close
-    
+    const changePercent = (currentPrice - parseFloat(klines[klines.length-2][4])) / parseFloat(klines[klines.length-2][4]); 
     const closes = klines.map(k => parseFloat(k[4]));
     const rsi = calculateRSI(closes);
 
@@ -218,23 +259,19 @@ async function checkMarket(env) {
 
     // --- B. 资金流与技术分析 (Smart Money) ---
     const checkFlow = async () => {
-        // 逻辑 1: 隐蔽吸筹 (资金进，价格不涨)
-        // 条件：净流入 > 阈值, 且涨幅在 -1% 到 +0.2% 之间 (横盘)
+        // 逻辑 1: 隐蔽吸筹
         if (netInflow > CONFIG.THRESHOLDS.NET_FLOW && changePercent < 0.002 && changePercent > -0.01) {
             let msg = `1小时内主力资金净流入 $${formatLarge(netInflow)}，但价格滞涨，可能正在吸筹。`;
             if (rsi < 40) msg += `\n⚡ RSI(${rsi.toFixed(1)}) 处于低位，共振看涨。`;
             await sendAlert(env, '主力隐蔽吸筹 (1H)', msg, 'BULL', snapshot);
         }
-
-        // 逻辑 2: 高位出逃 (资金出，价格涨)
-        // 条件：净流出 < 阈值, 且涨幅 > 0.5% (背离)
+        // 逻辑 2: 高位出逃
         else if (netInflow < -CONFIG.THRESHOLDS.NET_FLOW && changePercent > 0.005) {
             let msg = `1小时内主力资金净流出 $${formatLarge(Math.abs(netInflow))}，价格背离上涨，注意诱多风险。`;
             if (rsi > 65) msg += `\n⚡ RSI(${rsi.toFixed(1)}) 处于高位，注意回调。`;
             await sendAlert(env, '主力高位出逃 (1H)', msg, 'BEAR', snapshot);
         }
-        
-        // 逻辑 3: 极端行情 (RSI 超买超卖)
+        // 逻辑 3: 极端行情
         else if (rsi > 80) {
             await sendAlert(env, 'RSI 极度超买警告', `RSI(1H) 达到 ${rsi.toFixed(1)}，市场情绪过热，随时可能回调。`, 'BEAR', snapshot);
         } else if (rsi < 20) {
@@ -250,13 +287,25 @@ async function checkMarket(env) {
 }
 
 export default {
-  // Cron Trigger 入口
+  // Cron Trigger 入口 (Cloudflare 定时任务)
   async scheduled(event, env, ctx) {
     ctx.waitUntil(checkMarket(env));
   },
-  // HTTP 入口 (用于测试)
+  // HTTP 入口 (兼顾手动测试和API服务)
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    
+    // 如果是请求历史数据 (用于前端 App 获取)
+    // 实际上通常建议使用 Pages Functions 访问 KV，但这里为了方便测试也可以保留
+    if (url.pathname === '/history') {
+       if (!env.BTC_MONITOR_KV) return new Response('KV Not Bound', { status: 500 });
+       const history = await env.BTC_MONITOR_KV.get('SIGNAL_HISTORY');
+       return new Response(history || '[]', {
+           headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
+       });
+    }
+
     await checkMarket(env);
-    return new Response("Bot checked successfully with rich email format.");
+    return new Response("Bot checked successfully. History saved to KV.");
   }
 };

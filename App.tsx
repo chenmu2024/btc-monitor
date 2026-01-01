@@ -40,12 +40,15 @@ const App: React.FC = () => {
   const [advancedData, setAdvancedData] = useState<AdvancedMarketData | null>(null);
   const [orderBook, setOrderBook] = useState<OrderBookData | null>(null);
   const [signals, setSignals] = useState<AnalysisSignal[]>([]);
+  
+  // Initialize with localStorage for immediate rendering, then fetch server history
   const [historySignals, setHistorySignals] = useState<AnalysisSignal[]>(() => {
     try {
       const saved = localStorage.getItem('btc_monitor_history');
       return saved ? JSON.parse(saved) : [];
     } catch { return []; }
   });
+  
   const [isLoading, setIsLoading] = useState(true);
   const [isLive, setIsLive] = useState(false);
   
@@ -61,10 +64,40 @@ const App: React.FC = () => {
   const futuresKlinesRef = useRef<Record<string, KlineData[]>>({});
   const liquidationsRef = useRef<LiquidationEvent[]>([]);
 
-  // Persistence
+  // Persistence: Save only to LocalStorage (Server storage is handled by Bot)
   useEffect(() => {
     localStorage.setItem('btc_monitor_history', JSON.stringify(historySignals));
   }, [historySignals]);
+
+  // Load Server History on Mount
+  useEffect(() => {
+      const fetchServerHistory = async () => {
+          try {
+              const res = await fetch('/api/history');
+              if (res.ok) {
+                  const serverHistory = await res.json();
+                  if (Array.isArray(serverHistory) && serverHistory.length > 0) {
+                      setHistorySignals(prev => {
+                          // Merge Strategy: Combine Server + Local, remove duplicates by ID or Title+Time
+                          const combined = [...serverHistory, ...prev];
+                          const uniqueMap = new Map();
+                          combined.forEach(item => {
+                              // Create a unique key
+                              const key = item.id || `${item.title}-${item.unixtime}`;
+                              if (!uniqueMap.has(key)) {
+                                  uniqueMap.set(key, item);
+                              }
+                          });
+                          return Array.from(uniqueMap.values()).sort((a, b) => b.unixtime - a.unixtime).slice(0, 100);
+                      });
+                  }
+              }
+          } catch (e) {
+              console.log("Could not fetch server history, using local only.");
+          }
+      };
+      fetchServerHistory();
+  }, []);
 
   // 1. Periodic Advanced Data
   useEffect(() => {
@@ -179,10 +212,12 @@ const App: React.FC = () => {
                 const next = [...prev];
                 let changed = false;
                 newSignals.forEach(sig => {
+                    // Check duplicate by ID
                     if (next.some(h => h.id === sig.id)) return;
+                    // Check duplicate by Content + Time (within 30 mins)
                     const isDuplicate = next.some(h => 
                         h.title === sig.title && 
-                        (sig.unixtime - h.unixtime) < 1800 
+                        Math.abs(sig.unixtime - h.unixtime) < 1800 
                     );
                     if (!isDuplicate) {
                         next.unshift(sig);
@@ -372,7 +407,7 @@ const App: React.FC = () => {
 
       <div className="max-w-7xl mx-auto w-full mt-8 text-center border-t border-[#2b3139] pt-4">
         <p className="text-xs text-gray-500 font-mono">
-            Data Source: Binance Official API (Stream & REST) | Status: {isLive ? 'Live Connected' : 'Connecting...'} | Max Spot History: 1000 Days | Max Futures History: 1500 Days
+            Data Source: Binance Official API (Stream & REST) | Status: {isLive ? 'Live Connected' : 'Connecting...'} | Cloudflare Bot: Active
         </p>
       </div>
     </div>
