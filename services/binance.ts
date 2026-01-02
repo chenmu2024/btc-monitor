@@ -18,13 +18,19 @@ class BinanceService {
   // Polling State
   private isPollingMode = false;
   private pollingInterval: any = null;
+  private klinePollingInterval: any = null;
   private lastTickerPrice = 0;
+
+  // Track monitored intervals for fallback polling
+  private monitoredIntervals: string[] = ['5m', '15m', '30m', '1h', '4h', '1d'];
 
   // --- Proxy Helper ---
   private async fetchViaProxy(targetUrl: string): Promise<any> {
+    const timestamp = Date.now(); // Prevent caching
     try {
-      // 1. Cloudflare Functions Proxy
-      const proxyUrl = `/api/proxy?url=${encodeURIComponent(targetUrl)}`;
+      // 1. Cloudflare Functions Proxy (First Choice)
+      // Append timestamp to prevent aggressive CDN caching
+      const proxyUrl = `/api/proxy?url=${encodeURIComponent(targetUrl)}&t=${timestamp}`;
       const res = await fetch(proxyUrl);
       const contentType = res.headers.get("content-type");
       if (res.ok && contentType && contentType.includes("application/json")) {
@@ -162,14 +168,13 @@ class BinanceService {
   private switchToPolling(symbol: string) {
       if (this.isPollingMode) return;
       this.isPollingMode = true;
-      if (this.wsTicker) {
-          this.wsTicker.close();
-          this.wsTicker = null;
-      }
+      if (this.wsTicker) { this.wsTicker.close(); this.wsTicker = null; }
+      if (this.wsSpot) { this.wsSpot.close(); this.wsSpot = null; }
+      if (this.wsFutures) { this.wsFutures.close(); this.wsFutures = null; }
 
-      console.log("⚠️ Starting Polling Mode (Proxy Fallback)");
+      console.log("⚠️ Starting Polling Mode (Proxy Fallback for Ticker & Klines)");
 
-      // Poll Ticker every 3s
+      // 1. Poll Ticker every 3s
       this.pollingInterval = setInterval(async () => {
           const ticker = await this.fetchTicker(symbol);
           if (ticker) {
@@ -177,7 +182,44 @@ class BinanceService {
           }
       }, 3000);
 
-      // Trigger initial fetch
+      // 2. Poll Klines for Tables every 6s (Batch Request)
+      // This ensures the Flow Table updates even if WS is blocked
+      this.klinePollingInterval = setInterval(async () => {
+          // Fetch limit 2 to get the latest closed and current open candle
+          const limit = 2;
+          
+          // Execute requests in parallel but throttle slightly to avoid proxy limits if needed
+          const fetchAll = async () => {
+             const spotPromises = this.monitoredIntervals.map(i => this.fetchSpotKlines(symbol, i, limit));
+             const futuresPromises = this.monitoredIntervals.map(i => this.fetchFuturesKlines(symbol, i, limit));
+
+             const [spotResults, futuresResults] = await Promise.all([
+                 Promise.all(spotPromises),
+                 Promise.all(futuresPromises)
+             ]);
+
+             // Process Spot
+             spotResults.forEach((data, idx) => {
+                 if (data && data.length > 0) {
+                     const interval = this.monitoredIntervals[idx];
+                     // Notify subscribers for each updated candle
+                     data.forEach(k => this.notifyKline(symbol.toUpperCase(), interval, k, 'SPOT'));
+                 }
+             });
+
+             // Process Futures
+             futuresResults.forEach((data, idx) => {
+                 if (data && data.length > 0) {
+                     const interval = this.monitoredIntervals[idx];
+                     data.forEach(k => this.notifyKline(symbol.toUpperCase(), interval, k, 'FUTURES'));
+                 }
+             });
+          };
+
+          fetchAll();
+      }, 6000); // 6 seconds interval for klines
+
+      // Trigger initial fetch immediately
       this.fetchTicker(symbol).then(t => t && this.tickerSubscribers.forEach(cb => cb(t)));
   }
 
@@ -189,8 +231,9 @@ class BinanceService {
   // --- Klines Streaming ---
   
   connectSpotStream(streams: string[]) {
-    // If we are already in polling mode, we rely on the main App.tsx periodic updates or REST calls
-    // But to be safe, we can try WS for klines too, but it will likely fail if Ticker WS failed.
+    // Extract intervals from stream names like 'btcusdt@kline_1h'
+    this.monitoredIntervals = streams.map(s => s.split('_')[1]);
+    
     if (this.isPollingMode) return; 
 
     if (this.wsSpot) { this.wsSpot.close(); this.wsSpot = null; }
@@ -199,11 +242,12 @@ class BinanceService {
         const streamString = streams.join('/');
         this.wsSpot = new WebSocket(`wss://stream.binance.com:443/stream?streams=${streamString}`);
         this.wsSpot.onmessage = (event) => this.handleKlineMessage(event, 'SPOT');
-        this.wsSpot.onerror = () => {}; // Ignore, chart will just be static until refresh
+        this.wsSpot.onerror = () => {}; 
     } catch(e) {}
   }
 
   connectFuturesStream(streams: string[]) {
+    // Futures intervals are same as spot usually
     if (this.isPollingMode) return;
     
     if (this.wsFutures) { this.wsFutures.close(); this.wsFutures = null; }
@@ -239,7 +283,6 @@ class BinanceService {
   // --- Liquidation Stream ---
   connectLiquidationStream(symbol: string = 'btcusdt') {
      if (this.isPollingMode) return;
-     // Liquidation WS logic...
      if (this.wsLiquidation) return;
      try {
          this.wsLiquidation = new WebSocket(`wss://fstream.binance.com/ws/${symbol}@forceOrder`);

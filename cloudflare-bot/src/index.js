@@ -8,17 +8,17 @@
 
 const CONFIG = {
   SYMBOL: 'BTCUSDT',
-  // 邮件配置
+  // 邮件配置 (优先读取 env 环境变量)
   EMAIL_API_KEY: 're_becoqk6f_Pemb65UXXCGv6NN9gya5sP3p',
   EMAIL_TO: '1366629390@qq.com',
   EMAIL_FROM: 'BTC Monitor <onboarding@resend.dev>',
   
-  // 阈值设置
+  // --- 阈值设置 (已降低，适合震荡行情调试) ---
   THRESHOLDS: {
-    LARGE_WALL: 5000000,     // 500万U 挂单墙
-    NET_FLOW: 20000000,      // 2000万U 净流入/流出
-    RSI_OVERBOUGHT: 70,
-    RSI_OVERSOLD: 30
+    LARGE_WALL: 1000000,     // 100万U 挂单墙 (原 500万)
+    NET_FLOW: 5000000,       // 500万U 净流入/流出 (原 2000万)
+    RSI_OVERBOUGHT: 65,      // RSI > 65 预警 (原 70)
+    RSI_OVERSOLD: 35         // RSI < 35 预警 (原 30)
   }
 };
 
@@ -47,7 +47,6 @@ async function saveSignalToKV(env, signal) {
     let history = historyStr ? JSON.parse(historyStr) : [];
 
     // 2. 添加新信号 (去重)
-    // 简单的去重逻辑：如果最近的一条标题相同且时间在30分钟内，则不添加
     const lastSignal = history[0];
     if (lastSignal && lastSignal.title === signal.title && (signal.unixtime - lastSignal.unixtime) < 1800) {
       console.log('Duplicate signal skipped for KV');
@@ -130,18 +129,14 @@ async function sendAlert(env, title, message, level = 'INFO', snapshot = null) {
             </td>
           </tr>
           <tr>
-            <td style="padding: 4px 0; color: #666;">RSI (14):</td>
+            <td style="padding: 4px 0; color: #666;">RSI (1H):</td>
             <td style="padding: 4px 0; text-align: right; font-weight: bold; font-family: monospace;">${snapshot.rsi.toFixed(1)}</td>
           </tr>
           <tr>
-            <td style="padding: 4px 0; color: #666;">Net Flow (1H):</td>
+            <td style="padding: 4px 0; color: #666;">Net Flow (Latest):</td>
             <td style="padding: 4px 0; text-align: right; font-weight: bold; font-family: monospace; color: ${flowColor};">
               ${snapshot.netFlow > 0 ? '+' : ''}$${formatLarge(snapshot.netFlow)}
             </td>
-          </tr>
-          <tr>
-            <td style="padding: 4px 0; color: #666;">Volume (1H):</td>
-            <td style="padding: 4px 0; text-align: right; font-weight: bold; font-family: monospace;">$${formatLarge(snapshot.volume)}</td>
           </tr>
         </table>
       </div>
@@ -182,12 +177,15 @@ async function sendAlert(env, title, message, level = 'INFO', snapshot = null) {
         html: htmlContent
       })
     });
+    const result = await res.json();
+    console.log('Email sent:', result);
+    return result;
   } catch (e) {
     console.error('Network Error Sending Email', e);
   }
 }
 
-// RSI 计算 (简化版)
+// RSI 计算
 function calculateRSI(closes, period = 14) {
   if (closes.length < period + 1) return 50;
   let gains = 0, losses = 0;
@@ -203,10 +201,10 @@ function calculateRSI(closes, period = 14) {
 // --- 核心分析逻辑 ---
 async function checkMarket(env) {
   try {
-    // 1. 获取数据 (并行请求以提高速度)
+    // 1. 获取数据
     const [tickerRes, klineRes, depthRes] = await Promise.all([
       fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${CONFIG.SYMBOL}`),
-      fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${CONFIG.SYMBOL}&interval=1h&limit=50`), // Fetch more klines for accurate RSI
+      fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${CONFIG.SYMBOL}&interval=1h&limit=50`),
       fetch(`https://fapi.binance.com/fapi/v1/depth?symbol=${CONFIG.SYMBOL}&limit=20`)
     ]);
 
@@ -216,14 +214,25 @@ async function checkMarket(env) {
 
     const currentPrice = parseFloat(ticker.price);
     
-    // 2. 预计算市场指标 (Market Snapshot)
-    const lastK = klines[klines.length - 1]; 
-    const quoteVolume = parseFloat(lastK[7]); // Quote Volume in USDT
-    const buyVolume = parseFloat(lastK[9]); // Taker buy base asset volume
-    
-    // 计算净流入 (U本位近似值)
-    const netInflow = (buyVolume - (parseFloat(lastK[5]) - buyVolume)) * currentPrice;
-    const changePercent = (currentPrice - parseFloat(klines[klines.length-2][4])) / parseFloat(klines[klines.length-2][4]); 
+    // 2. K线分析
+    // 获取最新一根未收盘的K线 (Realtime) 和上一根已收盘的K线 (Confirmed)
+    const currentK = klines[klines.length - 1]; 
+    const prevK = klines[klines.length - 2];
+
+    const calculateFlow = (k) => {
+        const quoteVolume = parseFloat(k[7]); 
+        const buyVolume = parseFloat(k[9]); // Taker buy base asset volume
+        // 粗略计算: 主动买入 - (总成交 - 主动买入) = 净买入
+        const buyQuoteVal = buyVolume * currentPrice;
+        const totalQuoteVal = parseFloat(k[5]) * currentPrice; // Volume * Price
+        return buyQuoteVal - (totalQuoteVal - buyQuoteVal);
+    };
+
+    const currentFlow = calculateFlow(currentK);
+    const prevFlow = calculateFlow(prevK);
+    const flowToWatch = Math.abs(currentFlow) > Math.abs(prevFlow) ? currentFlow : prevFlow; // 取波动更大那个
+
+    const changePercent = (currentPrice - parseFloat(prevK[4])) / parseFloat(prevK[4]); 
     const closes = klines.map(k => parseFloat(k[4]));
     const rsi = calculateRSI(closes);
 
@@ -231,12 +240,12 @@ async function checkMarket(env) {
         price: currentPrice,
         changePercent: changePercent,
         rsi: rsi,
-        netFlow: netInflow,
-        volume: quoteVolume,
+        netFlow: flowToWatch,
+        volume: parseFloat(currentK[7]),
         symbol: CONFIG.SYMBOL
     };
 
-    // --- A. 深度墙分析 (Order Book) ---
+    // --- A. 深度墙分析 ---
     const checkDepth = async () => {
         const bids = depth.bids.map(x => ({ p: parseFloat(x[0]), q: parseFloat(x[1]) }));
         const asks = depth.asks.map(x => ({ p: parseFloat(x[0]), q: parseFloat(x[1]) }));
@@ -244,38 +253,34 @@ async function checkMarket(env) {
         const avgBid = bids.reduce((a,b) => a+b.q, 0) / bids.length;
         const avgAsk = asks.reduce((a,b) => a+b.q, 0) / asks.length;
         
-        // 4倍均值且金额大于阈值
         const buyWall = bids.find(b => b.q > avgBid * 4 && b.p * b.q > CONFIG.THRESHOLDS.LARGE_WALL);
         const sellWall = asks.find(a => a.q > avgAsk * 4 && a.p * a.q > CONFIG.THRESHOLDS.LARGE_WALL);
 
-        // 必须在现价 2% 范围内
-        if (buyWall && (currentPrice - buyWall.p)/currentPrice < 0.02) {
+        // 墙必须非常靠近现价 (1.5%)
+        if (buyWall && (currentPrice - buyWall.p)/currentPrice < 0.015) {
              await sendAlert(env, '发现主力买单墙', `位置: $${buyWall.p}\n金额: $${formatLarge(buyWall.p * buyWall.q)}`, 'BULL', snapshot);
         }
-        if (sellWall && (sellWall.p - currentPrice)/currentPrice < 0.02) {
+        if (sellWall && (sellWall.p - currentPrice)/currentPrice < 0.015) {
              await sendAlert(env, '发现主力卖单墙', `位置: $${sellWall.p}\n金额: $${formatLarge(sellWall.p * sellWall.q)}`, 'BEAR', snapshot);
         }
     };
 
-    // --- B. 资金流与技术分析 (Smart Money) ---
+    // --- B. 资金流与 RSI ---
     const checkFlow = async () => {
-        // 逻辑 1: 隐蔽吸筹
-        if (netInflow > CONFIG.THRESHOLDS.NET_FLOW && changePercent < 0.002 && changePercent > -0.01) {
-            let msg = `1小时内主力资金净流入 $${formatLarge(netInflow)}，但价格滞涨，可能正在吸筹。`;
-            if (rsi < 40) msg += `\n⚡ RSI(${rsi.toFixed(1)}) 处于低位，共振看涨。`;
-            await sendAlert(env, '主力隐蔽吸筹 (1H)', msg, 'BULL', snapshot);
+        // 逻辑 1: 隐蔽吸筹 (流正，价不涨)
+        if (currentFlow > CONFIG.THRESHOLDS.NET_FLOW && changePercent < 0.005) {
+            await sendAlert(env, '主力吸筹 (资金流入)', `资金净流入 $${formatLarge(currentFlow)}，价格未明显上涨。`, 'BULL', snapshot);
         }
-        // 逻辑 2: 高位出逃
-        else if (netInflow < -CONFIG.THRESHOLDS.NET_FLOW && changePercent > 0.005) {
-            let msg = `1小时内主力资金净流出 $${formatLarge(Math.abs(netInflow))}，价格背离上涨，注意诱多风险。`;
-            if (rsi > 65) msg += `\n⚡ RSI(${rsi.toFixed(1)}) 处于高位，注意回调。`;
-            await sendAlert(env, '主力高位出逃 (1H)', msg, 'BEAR', snapshot);
+        // 逻辑 2: 高位出逃 (流负，价涨)
+        else if (currentFlow < -CONFIG.THRESHOLDS.NET_FLOW && changePercent > -0.002) {
+            await sendAlert(env, '主力出逃 (资金流出)', `资金净流出 $${formatLarge(Math.abs(currentFlow))}，注意诱多。`, 'BEAR', snapshot);
         }
-        // 逻辑 3: 极端行情
-        else if (rsi > 80) {
-            await sendAlert(env, 'RSI 极度超买警告', `RSI(1H) 达到 ${rsi.toFixed(1)}，市场情绪过热，随时可能回调。`, 'BEAR', snapshot);
-        } else if (rsi < 20) {
-            await sendAlert(env, 'RSI 极度超卖警告', `RSI(1H) 达到 ${rsi.toFixed(1)}，市场进入超卖区，可能出现反弹。`, 'BULL', snapshot);
+        
+        // 逻辑 3: RSI 预警
+        if (rsi > CONFIG.THRESHOLDS.RSI_OVERBOUGHT) {
+            await sendAlert(env, 'RSI 超买预警', `RSI(1H) 达到 ${rsi.toFixed(1)}，短期可能回调。`, 'BEAR', snapshot);
+        } else if (rsi < CONFIG.THRESHOLDS.RSI_OVERSOLD) {
+            await sendAlert(env, 'RSI 超卖预警', `RSI(1H) 达到 ${rsi.toFixed(1)}，短期可能反弹。`, 'BULL', snapshot);
         }
     };
 
@@ -287,16 +292,16 @@ async function checkMarket(env) {
 }
 
 export default {
-  // Cron Trigger 入口 (Cloudflare 定时任务)
+  // 1. Cron Trigger (每分钟自动运行)
   async scheduled(event, env, ctx) {
     ctx.waitUntil(checkMarket(env));
   },
-  // HTTP 入口 (兼顾手动测试和API服务)
+  
+  // 2. HTTP 入口 (用于手动测试)
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     
-    // 如果是请求历史数据 (用于前端 App 获取)
-    // 实际上通常建议使用 Pages Functions 访问 KV，但这里为了方便测试也可以保留
+    // 前端获取历史
     if (url.pathname === '/history') {
        if (!env.BTC_MONITOR_KV) return new Response('KV Not Bound', { status: 500 });
        const history = await env.BTC_MONITOR_KV.get('SIGNAL_HISTORY');
@@ -305,7 +310,15 @@ export default {
        });
     }
 
+    // 强制发送测试邮件: 访问 你的worker地址?test_email=true
+    if (url.searchParams.get('test_email') === 'true') {
+        const testSnapshot = { price: 65000, changePercent: 0.01, rsi: 50, netFlow: 1000000, volume: 5000000, symbol: 'TEST' };
+        await sendAlert(env, '测试邮件 (Test Alert)', '如果您收到这封邮件，说明机器人邮件发送功能正常。', 'BULL', testSnapshot);
+        return new Response("Test email sent. Check your inbox.");
+    }
+
+    // 手动触发一次检查
     await checkMarket(env);
-    return new Response("Bot checked successfully. History saved to KV.");
+    return new Response("Bot checked successfully (Manual Trigger).");
   }
 };

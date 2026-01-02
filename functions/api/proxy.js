@@ -32,7 +32,6 @@ export async function onRequest(context) {
 
     const response = await fetch(decodedUrl, {
       headers: {
-        // 使用常见的浏览器 UA，防止被交易所防火墙拦截
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'application/json',
         'Content-Type': 'application/json'
@@ -46,7 +45,8 @@ export async function onRequest(context) {
       headers: {
         ...corsHeaders,
         'Content-Type': 'application/json',
-        'Cache-Control': 'public, max-age=5, s-maxage=5',
+        // Reduce cache to 3 seconds max for real-time polling accuracy
+        'Cache-Control': 'public, max-age=3, s-maxage=3', 
       }
     });
 
