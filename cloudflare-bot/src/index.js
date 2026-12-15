@@ -8,9 +8,8 @@
 
 const CONFIG = {
   SYMBOL: 'BTCUSDT',
-  // 邮件配置 (优先读取 env 环境变量)
-  EMAIL_API_KEY: 're_becoqk6f_Pemb65UXXCGv6NN9gya5sP3p',
-  EMAIL_TO: '1366629390@qq.com',
+  // 邮件配置 (凭据及收件人仅由部署环境注入)
+
   EMAIL_FROM: 'BTC Monitor <onboarding@resend.dev>',
   
   // --- 阈值设置 (已降低，适合震荡行情调试) ---
@@ -89,15 +88,15 @@ async function sendAlert(env, title, message, level = 'INFO', snapshot = null) {
     await saveSignalToKV(env, signalObj); 
   }
 
-  const apiKey = env.RESEND_API_KEY || CONFIG.EMAIL_API_KEY;
-  const toEmail = env.EMAIL_TO || CONFIG.EMAIL_TO;
+  const apiKey = env.RESEND_API_KEY;
+  const toEmail = env.EMAIL_TO;
 
   if (!apiKey || apiKey.includes('re_123')) {
     console.log('Missing Email API Key');
     return;
   }
   
-  if (toEmail.includes('example.com')) {
+  if (!toEmail || toEmail.includes('example.com')) {
     return;
   }
 
