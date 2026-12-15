@@ -1,13 +1,13 @@
 import React,{useEffect,useState} from 'react';
 import type {Preset,Signal} from '../services/macd';
-import {parseJournal,validatePosition,positionRisk,parseMark,closePosition,journalStats,reverseStatus} from '../services/journal';
+import {parseJournal,validatePosition,positionRisk,parseMark,closePosition,journalStats,reverseStatus,MAX_BACKUP_BYTES,prepareRestore,assertRestoreUnchanged} from '../services/journal';
 import type {Journal,Position,Side,Mark} from '../services/journal';
 const KEY='btc-monitor-journal-v1';
 const input='w-full min-w-0 rounded border border-[#3b424a] bg-[#0b0e11] px-3 py-2 text-gray-100';
 const btn='rounded border border-[#3b424a] px-3 py-2 text-sm disabled:opacity-50';
 const fmt=(n:number|null,d=2)=>n===null?'—':n.toLocaleString('en-US',{maximumFractionDigits:d});
 const color=(n:number|null)=>n===null?'text-gray-400':n<0?'text-[#f6465d]':n>0?'text-[#0ecb81]':'text-gray-200';
-function read(){try{const raw=localStorage.getItem(KEY);return {journal:parseJournal(raw),raw,error:''}}catch{return {journal:null,raw:null,error:'本地记录不可读取；未覆盖原数据。请检查浏览器存储。'}}}
+function read(){let raw:string|null=null;try{raw=localStorage.getItem(KEY);return {journal:parseJournal(raw),raw,error:''}}catch{return {journal:null,raw,error:'本地记录不可读取；未覆盖原数据。可先导出原始记录，再使用有效备份恢复。'}}}
 async function fetchMark(){
  for(const path of ['/api/position-mark','https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT']){
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
@@ -17,6 +17,7 @@ async function fetchMark(){
 }
 export default function PositionJournal({preset,daily}:{preset:Preset;daily:Signal|null}){
  const [stored,setStored]=useState(read),[error,setError]=useState('');
+ const [restore,setRestore]=useState<ReturnType<typeof prepareRestore>|null>(null),[restoreChecked,setRestoreChecked]=useState(false);
  const [side,setSide]=useState<Side>('long'),[entry,setEntry]=useState(''),[qty,setQty]=useState(''),[stop,setStop]=useState(''),[equity,setEquity]=useState(''),[risk,setRisk]=useState('0.5');
  const [mark,setMark]=useState<Mark|null>(null),[now,setNow]=useState(Date.now()),[markError,setMarkError]=useState('');
  const [exit,setExit]=useState(''),[fees,setFees]=useState(''),[funding,setFunding]=useState(''),[reason,setReason]=useState('手动平仓');
@@ -49,15 +50,33 @@ export default function PositionJournal({preset,daily}:{preset:Preset;daily:Sign
   }catch(e){setError(e instanceof Error?e.message:'输入无效')}
  }
  function backup(){
-  if(!j)return;
-  const url=URL.createObjectURL(new Blob([JSON.stringify(j,null,2)],{type:'application/json'}));
+  if(!j&&stored.raw===null)return;
+  const url=URL.createObjectURL(new Blob([j?JSON.stringify(j,null,2):stored.raw!],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='btc-journal-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
+ async function selectBackup(file:File|undefined){
+  setRestore(null);setRestoreChecked(false);setError('');
+  if(!file)return;
+  try{if(file.size>MAX_BACKUP_BYTES)throw Error('备份文件超过4 MiB限制');
+   const expected=localStorage.getItem(KEY);
+   const draft=prepareRestore(await file.text(),expected);
+   setRestore(draft);
+  }catch(e){setError(e instanceof Error?e.message:'备份文件无效')}
+ }
+ function applyRestore(){
+  if(!restore||!restoreChecked)return;
+  try{assertRestoreUnchanged(restore.expectedRaw,localStorage.getItem(KEY));
+   localStorage.setItem(KEY,restore.normalized);
+   setStored({journal:restore.journal,raw:restore.normalized,error:''});
+   setRestore(null);setRestoreChecked(false);setError('');
+  }catch(e){setError(e instanceof Error?e.message:'恢复失败');setRestore(null);setRestoreChecked(false)}
  }
  const metrics=p?positionRisk(p,fresh):null;
  const signal=p?reverseStatus(p,preset,daily):'unknown';
  const stats=journalStats(j?.trades??[]);
  return <section aria-label="本地持仓与复盘" className="max-w-7xl mx-auto w-full mb-6 bg-[#1e2329] rounded-lg border border-[#2b3139] p-4 md:p-6 text-gray-100">
-  <div className="flex flex-wrap gap-3 justify-between items-start mb-4"><div><h2 className="text-xl font-bold">持仓风险与交易复盘</h2><p className="text-sm text-gray-400 mt-1">BTCUSDT 永续 · 单笔手动记录 · 数据仅存本浏览器，不连接交易账户</p></div><button className={btn} disabled={!j} onClick={backup}>导出本地记录</button></div>
+  <div className="flex flex-wrap gap-3 justify-between items-start mb-4"><div><h2 className="text-xl font-bold">持仓风险与交易复盘</h2><p className="text-sm text-gray-400 mt-1">BTCUSDT 永续 · 单笔手动记录 · 数据仅存本浏览器，不连接交易账户</p></div><div className="flex flex-wrap gap-2 items-center"><button className={btn} disabled={!j&&stored.raw===null} onClick={backup}>导出本地记录</button><label className="text-sm">导入备份<input aria-label="导入备份" className="block text-xs max-w-full mt-1" type="file" accept=".json,application/json" onChange={e=>{void selectBackup(e.target.files?.[0]);e.target.value=''}}/></label></div></div>
+  {restore&&<div className="border border-[#f0b90b] rounded p-3 mb-4 text-sm space-y-2"><p className="font-semibold">备份预览：{restore.journal.trades.length}笔已平仓记录 · {restore.journal.position?'含未平仓记录':'无未平仓记录'}</p><p className="text-[#f0b90b]">恢复将完整替换当前本地记录，不自动合并。请先导出原记录。</p><label className="flex gap-2 items-center"><input type="checkbox" checked={restoreChecked} onChange={e=>setRestoreChecked(e.target.checked)}/>我确认替换当前记录</label><div className="flex gap-2"><button className={btn} disabled={!restoreChecked} onClick={applyRestore}>确认恢复</button><button className={btn} onClick={()=>{setRestore(null);setRestoreChecked(false)}}>取消恢复</button></div></div>
   {(stored.error||error)&&<p role="alert" className="text-[#f6465d] mb-3 break-words">{stored.error||error}</p>}
   {!j?<p>无法安全读取记录，已停止写入。</p>:<div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
   <div className="min-w-0">
