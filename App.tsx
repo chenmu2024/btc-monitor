@@ -5,6 +5,7 @@ import FlowTable from './components/FlowTable';
 import SmartMonitor from './components/SmartMonitor';
 import AnalysisGuide from './components/AnalysisGuide';
 import KlineChart from './components/KlineChart';
+import MacdPanel from './components/MacdPanel';
 import { analyzeMarket } from './services/analysis';
 import { FlowDataRow, TickerData, KlineData, AnalysisSignal, AdvancedMarketData, OrderBookData, LiquidationEvent } from './types';
 import { getValueColor } from './utils';
@@ -380,6 +381,8 @@ const App: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <MacdPanel />
 
       <div className="max-w-7xl mx-auto w-full grid grid-cols-1 lg:grid-cols-3 gap-6 flex-1">
         <div className="lg:col-span-1 flex flex-col gap-6">

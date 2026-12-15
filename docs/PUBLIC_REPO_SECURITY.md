@@ -1,0 +1,3 @@
+# Public repository credential incident
+
+A legacy hard-coded mail credential and recipient were found during the public-repository review. Treat the old credential as exposed, regardless of whether the working tree has been cleaned. Revoke it at the provider, issue a replacement, and configure `RESEND_API_KEY` and `EMAIL_TO` as Cloudflare deployment secrets/settings. Never commit their values. Check provider usage logs, rotate any reused credentials, and review Git history and secret-scanning alerts. Removing values from the current branch is not historical erasure. This change does not rotate credentials or deploy the bot. If variables are absent, the bot skips email delivery.
