@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
-import {PERIODS,PRESETS,DUR,snapshot,candidate,newCross,calculateRisk} from '../services/macd';
+import {PERIODS,PRESETS,DUR,snapshot,candidate,recoveredCrosses,calculateRisk} from '../services/macd';
 import type {Period,Preset,Signal,Params} from '../services/macd';
 const labels:Record<Period,string>={'4h':'4小时','1d':'日线','1w':'周线'};
 const stateLabel=(s:number)=>s>0?'金叉状态':s<0?'死叉状态':'中性';
@@ -43,11 +43,14 @@ export default function MacdPanel(){
     const {period,signal,error}=item;
     if(!signal){err[period]=error;continue}
     next[period]=signal;
-    if(newCross(seen.current[period],signal))messages.push(labels[period]+' MACD '+(signal.cross>0?'金叉':'死叉')+' · '+local(signal.closeTime));
+    const prior=seen.current[period];
+    if(prior!==undefined&&signal.closeTime<prior){delete next[period];err[period]='数据时间倒退';continue}
+    if(prior!==undefined&&prior<signal.firstClose)messages.push(labels[period]+' 历史检查窗口不足，可能存在未恢复信号');
+    for(const cross of recoveredCrosses(prior,signal))messages.push(labels[period]+' MACD '+(cross.side>0?'金叉':'死叉')+' · '+local(cross.time)+(cross.time<signal.closeTime?'（补报）':''));
     seen.current[period]=signal.closeTime;
    }
    if(messages.length){
-    const context=' · 日线 '+(next['1d']?stateLabel(next['1d'].state):'未知')+' / 周线 '+(next['1w']?stateLabel(next['1w'].state):'未知');
+    const context=' · 当前日线 '+(next['1d']?stateLabel(next['1d'].state):'未知')+' / 周线 '+(next['1w']?stateLabel(next['1w'].state):'未知');
     const full=messages.map(x=>x+context);
     setNotices(prev=>[...full,...prev].slice(0,20));
     if(notifyRef.current&&typeof Notification!=='undefined'&&Notification.permission==='granted')for(const message of full){try{new Notification('BTCUSDT 永续 MACD',{body:message})}catch{}}
@@ -57,7 +60,7 @@ export default function MacdPanel(){
   void refresh();const timer=setInterval(()=>void refresh(),60000);
   return()=>{active=false;clearInterval(timer)};
  },[preset]);
- const fresh=(p:Period)=>updated&&now-updated<150000&&data[p]&&now-data[p]!.closeTime<DUR[p]+120000?data[p]!:null;
+ const fresh=(p:Period)=>updated&&now-updated<150000&&data[p]&&now-data[p]!.closeTime<DUR[p]?data[p]!:null;
  const w=fresh('1w'),d=fresh('1d'),plan=candidate(w,d);
  let calc:ReturnType<typeof calculateRisk>|null=null;
  try{calc=calculateRisk(Number(equity),Number(entry),Number(stop),Number(risk),side)}catch{}
@@ -73,7 +76,7 @@ export default function MacdPanel(){
   </div>
   <div className="mt-3 rounded-lg border border-[#3b424a] p-3 flex flex-wrap gap-3 justify-between items-center"><div><span className="text-gray-400 text-sm">日线收盘候选： </span><strong className={col(plan==='LONG'?1:plan==='SHORT'?-1:0)}>{plan==='LONG'?'同向多头研究信号':plan==='SHORT'?'同向空头研究信号':'WAIT · 无确认候选'}</strong><p className="text-xs text-gray-400 mt-1">仅当日线新交叉与周线状态同向；未追踪实际仓位，反向日线交叉需自行核对退出条件。</p></div><span className="text-xs text-gray-400">{updated?'最近检查 '+local(updated):'尚未检查'}</span></div>
   <div className="mt-5 grid grid-cols-1 lg:grid-cols-2 gap-5">
-  <div className="min-w-0"><h3 className="font-semibold mb-2">新交叉提醒</h3><p className="text-xs text-gray-400 mb-2">每分钟检查；首次打开只建立基线，不重发旧信号。页面关闭或浏览器休眠时不保证提醒。</p><div className="max-h-48 overflow-auto text-sm space-y-2" aria-live="polite">{notices.length?notices.map((n,i)=><p key={i} className="p-2 rounded bg-[#161a1e] break-words">{n}</p>):<p className="text-gray-400 p-3 bg-[#161a1e] rounded">暂无新确认交叉</p>}</div></div>
+  <div className="min-w-0"><h3 className="font-semibold mb-2">新交叉提醒</h3><p className="text-xs text-gray-400 mb-2">每分钟检查；首次打开只建立基线，不重发旧信号。同一页面恢复连接后补报窗口内交叉；日线/周线为本次检查状态，并非历史交叉时状态。页面关闭或浏览器休眠时不保证提醒。</p><div className="max-h-48 overflow-auto text-sm space-y-2" aria-live="polite">{notices.length?notices.map((n,i)=><p key={i} className="p-2 rounded bg-[#161a1e] break-words">{n}</p>):<p className="text-gray-400 p-3 bg-[#161a1e] rounded">暂无新确认交叉</p>}</div></div>
   <div className="min-w-0"><h3 className="font-semibold mb-2">全仓 5× · 风险与止损计算</h3><div className="grid grid-cols-2 gap-3 text-sm">
   <label>账户权益 (USDT)<input className={inputClass} type="number" min="0" value={equity} onChange={e=>setEquity(e.target.value)} placeholder="本地输入"/></label>
   <label>计划开仓价<input className={inputClass} type="number" min="0" value={entry} onChange={e=>setEntry(e.target.value)} placeholder="输入合约价格"/></label>
