@@ -1,4 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
+import PositionJournal from './PositionJournal';
 import {PERIODS,PRESETS,DUR,snapshot,candidate,recoveredCrosses,calculateRisk} from '../services/macd';
 import type {Period,Preset,Signal,Params} from '../services/macd';
 const labels:Record<Period,string>={'4h':'4小时','1d':'日线','1w':'周线'};
@@ -65,7 +66,7 @@ export default function MacdPanel(){
  let calc:ReturnType<typeof calculateRisk>|null=null;
  try{calc=calculateRisk(Number(equity),Number(entry),Number(stop),Number(risk),side)}catch{}
  const inputClass='w-full min-w-0 rounded border border-[#3b424a] bg-[#0b0e11] px-3 py-2 text-gray-100';
- return <section aria-label="MACD策略研究" className="max-w-7xl mx-auto w-full mb-6 bg-[#1e2329] rounded-lg border border-[#2b3139] p-4 md:p-6 text-gray-100">
+ return <><section aria-label="MACD策略研究" className="max-w-7xl mx-auto w-full mb-6 bg-[#1e2329] rounded-lg border border-[#2b3139] p-4 md:p-6 text-gray-100">
   <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
    <div><h2 className="text-xl font-bold">BTCUSDT 永续 · MACD 趋势监控</h2><p className="text-sm text-gray-400 mt-1">仅使用已收盘K线 · 研究信号，非自动下单 · 4H 辅助观察</p></div>
    <div className="flex flex-wrap items-center gap-2"><label className="text-sm text-gray-300">候选策略 <select className="bg-[#0b0e11] rounded border border-[#3b424a] p-2 ml-1" value={preset} onChange={e=>{const v=e.target.value as Preset;setPreset(v);setStop(String(PRESETS[v].stop))}}><option value="A">A · 传统 4%</option><option value="B">B · 抗震荡 5%</option><option value="C">C · 低亏损 3%</option></select></label>
@@ -88,5 +89,5 @@ export default function MacdPanel(){
   {calc?<div className="mt-3 grid grid-cols-2 gap-2 text-sm bg-[#161a1e] rounded p-3 tabular-nums break-words"><div>止损参考价<br/><strong className="text-[#f6465d]">{fmt(calc.stop)}</strong></div><div>风险预算<br/><strong>{fmt(calc.budget)} U</strong></div><div>理论数量<br/><strong>{fmt(calc.qty,8)} BTC</strong></div><div>初始保证金<br/><strong>{fmt(calc.margin)} U</strong></div><div>名义价值<br/><strong>{fmt(calc.notional)} U</strong></div><div>预估双边成本<br/><strong>{fmt(calc.cost)} U</strong></div>{calc.marginPercent>10&&<p className="col-span-2 text-[#f0b90b]">保证金超过权益10%，请重新评估仓位。</p>}</div>:<p className="text-xs text-gray-400 mt-3">输入有效权益、价格及不超过1%的风险预算。</p>}
   <p className="text-xs text-gray-400 mt-2">预留每边0.07%模拟成本；不含资金费率、极端滑点及强平机制。数量需按交易所规则向下取整。数据仅在本页面内存，不上传。</p></div>
   </div>
- </section>
+ </section><PositionJournal preset={preset} daily={d}/></>
 }

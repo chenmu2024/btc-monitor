@@ -9,3 +9,9 @@
 
 ## V2.1
 Recover missed confirmed crossings within the loaded window while the same page stays open. Context is current, not historical. Refuse stale candles at close boundaries and reject future weekly context. Both legacy proxies now restrict public BTCUSDT GET endpoints and forbid redirects. CI build pending; no deployment or continuous server notification is claimed.
+
+## V3 local journal
+Manual single position, entry-equity risk, mark-price polling while open, explicit close with fees and signed funding, local-only storage and JSON export. No actual orders, no account API, no auto liquidation, no server journal. Daily reverse check uses selected preset; if different from recorded preset it is UNKNOWN. Dot handles background email alerts; no new bot or scheduled job. Historical journal statistics reflect manual records only. Browser and real production network tests pending.
+
+## V3.1 backup recovery
+Local JSON backup import, 4 MiB limit, schema and financial-value validation, preview, explicit replacement confirmation and concurrent-update guard. No upload. Corrupt saved data may be exported as raw before replacement. No automatic merge or encryption; keep backups private.
