@@ -31,6 +31,7 @@ try{
    const u=new URL(route.request().url());
    if(u.origin!==base)return route.abort();
    if(u.pathname==='/api/macd-klines')return route.fulfill({json:bars(u.searchParams.get('interval'),500,stale)});
+   if(u.pathname==='/api/position-mark')return route.fulfill({json:{symbol:'BTCUSDT',markPrice:'49000',time:now}});
    if(u.pathname==='/api/history')return route.fulfill({json:[]});
    if(u.pathname==='/api/proxy'){
     const target=new URL(u.searchParams.get('url'));
@@ -61,6 +62,25 @@ try{
   assert.equal(await panel.getByText('暂无新确认交叉').count(),1);
   const bounds=await panel.evaluate(el=>({scroll:el.scrollWidth,client:el.clientWidth,left:el.getBoundingClientRect().left,right:el.getBoundingClientRect().right,viewport:innerWidth}));
   assert.ok(bounds.scroll<=bounds.client+2 && bounds.left>=-1 && bounds.right<=bounds.viewport+1,JSON.stringify(bounds));
+  const journal=page.getByRole('region',{name:'本地持仓与复盘'});
+  await journal.getByLabel('开仓时权益 (USDT)').fill('10000');
+  await journal.getByLabel('持仓开仓价').fill('50000');
+  await journal.getByLabel('持仓数量 (BTC)').fill('0.02');
+  await journal.getByLabel('计划止损价').fill('47500');
+  await journal.getByRole('button',{name:'保存持仓记录'}).click();
+  await journal.getByText('-20 U',{exact:true}).waitFor({timeout:15000});
+  await page.reload({waitUntil:'domcontentloaded'});
+  await journal.getByText('-20 U',{exact:true}).waitFor({timeout:15000});
+  await journal.getByLabel('实际或模拟平仓价').fill('51000');
+  await journal.getByLabel('总手续费 (USDT)').fill('2');
+  await journal.getByLabel('净资金费 (收入正/支出负)').fill('-1');
+  await journal.getByRole('button',{name:'记录平仓（不下单）'}).click();
+  await journal.getByText('17 U',{exact:true}).first().waitFor();
+  await page.reload({waitUntil:'domcontentloaded'});
+  await journal.getByText('17 U',{exact:true}).first().waitFor();
+  const jb=await journal.evaluate(el=>({scroll:el.scrollWidth,client:el.clientWidth}));
+  assert.ok(jb.scroll<=jb.client+2,JSON.stringify(jb));
+  console.log('JOURNAL PASS',width,'manual position, mark PnL, close, local persistence');
   stale=true;await panel.getByLabel('候选策略').selectOption('C');
   await panel.getByText('等待最新已收盘K线').first().waitFor({timeout:15000});
   assert.equal(await panel.getByText('等待最新已收盘K线').count(),3);
